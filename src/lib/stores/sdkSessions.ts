@@ -15,6 +15,7 @@ import { SCREENSHOT_PROMPT_NOTICE, hasScreenshotImage } from '$lib/utils/screens
 import type { McpServerConfig } from '$lib/types/mcp';
 import { shouldQueue, providerExhaustion, nextWindowResetAt } from './queueDetection';
 import { USAGE_LIMIT_CONTINUATION, MAX_USAGE_LIMIT_RETRIES, cutOffBySubagentLimit } from '$lib/utils/usageLimitRecovery';
+import { awaitingRunningCommands } from '$lib/utils/deferralWatchdog';
 import { withRestartResume } from '$lib/utils/restartResume';
 import { replayCumulativeUsage, stepCumulativeUsage } from '$lib/utils/usageCost';
 import { panes, focusedPaneSessionId, onScreenSessionIds } from './panes';
@@ -1384,6 +1385,11 @@ function createSdkSessionsStore() {
       subscribe(ss => { s = ss.find(x => x.id === id); })();
       // Anything that settled the turn meanwhile cleared completionDeferred.
       if (!s || !s.completionDeferred || s.stopRequestedAt) return;
+      // A running background command is silent, not lost: keep waiting (up to a ceiling).
+      if (awaitingRunningCommands((s.liveSubagentIds ?? []).length, s.liveBackgroundTasks ?? [], Date.now())) {
+        armDeferralWatchdog(id);
+        return;
+      }
       const stuckSubagents = (s.liveSubagentIds ?? []).length;
       const stuckTasks = (s.liveBackgroundTasks ?? []).filter(t => t.kind !== 'server').length;
       console.warn(
