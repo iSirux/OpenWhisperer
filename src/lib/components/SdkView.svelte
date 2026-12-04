@@ -1090,14 +1090,19 @@
    */
   function handleEditQueuedTurn(turn: RateLimitedState) {
     const targetId = sessionId;
+    // The ghost holds the text as shown; the parked prompt can carry a send-time
+    // notice (an `ow send` provenance block) that must not land in the user's draft.
+    const before = sdkSessions.getSession(targetId);
+    const ghost = before ? findParkedGhostMessage(before.messages, turn) : undefined;
+    const text = ghost?.sentBy && ghost.content ? ghost.content : turn.prompt;
     sdkSessions.clearRateLimited(targetId, turn.id);
     if (promptInputRef) {
-      promptInputRef.loadForEdit(turn.prompt, turn.images);
+      promptInputRef.loadForEdit(text, turn.images);
       return;
     }
     const current = sdkSessions.getSession(targetId);
     const existing = (current?.draftPrompt ?? "").replace(/\s+$/, "");
-    const body = turn.prompt.trim();
+    const body = text.trim();
     const images = [...(current?.draftImages ?? []), ...(turn.images ?? [])];
     sdkSessions.updateDraft(
       targetId,

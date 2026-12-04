@@ -2,8 +2,11 @@
  * `ow` CLI inbox — applies requests written by the `ow` CLI (run by an agent
  * inside its session, or by the user in a terminal): create a schedule, launch a
  * session now, list/update/cancel schedules, add a Pile item, add/remove a quick
- * action or prompt chip, report the accounts with live usage, ping. (`ow sessions` / `ow transcript` and the
- * quick-action/chip `list` read the app's files directly and never get here.)
+ * action or prompt chip, report the accounts with live usage, register/remove a
+ * repository, send a message to / stop / archive another session, ping.
+ * (`ow sessions` / `ow transcript` / `ow status` / `ow wait` / `ow repo list` and
+ * the quick-action/chip `list` read the app's files — and `status.json`, kept by
+ * `cliStatus.ts` — directly and never get here.)
  *
  * Protocol and rationale: docs/cli-scheduling-spec.md. The backend only moves
  * files (`take_cli_requests` / `write_cli_ack`); everything that needs app state
@@ -17,7 +20,15 @@ import { getVersion } from '@tauri-apps/api/app';
 import { dev } from '$app/environment';
 
 import { repos, findRepoById, type RepoConfig } from './repos';
-import { sdkSessions, normalizeScopePath, type EffortLevel, type SdkSession } from './sdkSessions';
+import {
+  sdkSessions,
+  normalizeScopePath,
+  parkedTurnsOf,
+  type EffortLevel,
+  type MessageSender,
+  type SdkSession,
+} from './sdkSessions';
+import { cliSessionStatus, flushCliStatus, startCliStatus } from './cliStatus';
 import { settings } from './settings';
 import { pile } from './pile';
 import {
@@ -60,7 +71,14 @@ const STALE_MS = 60_000;
  * Requests that change durable state and are safe to apply late: the CLI leaves
  * them in the inbox when the app does not answer, and they apply on next launch.
  */
-const DURABLE_KINDS: ReadonlySet<string> = new Set(['schedule', 'pile_add', 'quick_action', 'chip']);
+const DURABLE_KINDS: ReadonlySet<string> = new Set(['schedule', 'pile_add', 'quick_action', 'chip', 'repo_add']);
+/**
+ * Agent-to-agent `ow send` chain limit: a message sent by a session whose own last
+ * turn came from another agent counts one hop further. Past this, the send is
+ * refused until the user types into one of them, so two agents can't keep each
+ * other busy forever.
+ */
+const MAX_AGENT_HOPS = 4;
 
 type Provider = 'claude' | 'openai';
 type CliEffort = 'off' | 'low' | 'medium' | 'high' | 'xhigh' | 'max';
@@ -86,6 +104,18 @@ interface CliTarget {
    */
   account?: string | null;
   newWorktree: boolean;
+  /** `ow run --add-repo`: register this folder when the repository isn't registered yet. */
+  register?: RepoSpec | null;
+}
+
+/** A folder to register as a repository, with what the CLI's git detection found there. */
+interface RepoSpec {
+  path: string;
+  name?: string | null;
+  /** Main worktree root of the git repository containing `path` (null = not in a git repo). */
+  repoPath: string | null;
+  /** Linked worktree root containing `path`, when it isn't the main checkout. */
+  worktreePath: string | null;
 }
 
 interface CliRequest {
@@ -102,7 +132,12 @@ interface CliRequest {
     | 'pile_add'
     | 'quick_action'
     | 'chip'
-    | 'accounts';
+    | 'accounts'
+    | 'repo_add'
+    | 'repo_remove'
+    | 'send'
+    | 'stop'
+    | 'archive';
   cwd: string;
   sessionId: string | null;
   prompt?: string;
@@ -118,6 +153,18 @@ interface CliRequest {
   title?: string | null;
   /** quick_action / chip */
   op?: 'add' | 'remove';
+  /** repo_add */
+  repoSpec?: RepoSpec;
+  /** repo_remove: name or path */
+  repo?: string;
+  /** send / stop / archive: the session to act on (id or unique prefix) */
+  targetSessionId?: string;
+  /** send: queue behind a pending question / plan / permission instead of refusing */
+  queue?: boolean;
+  /** stop / archive: allowed to act on the invoking session itself */
+  self?: boolean;
+  /** archive: stop a running turn first; repo_remove: remove even with live sessions */
+  force?: boolean;
 }
 
 type CliAck =
@@ -192,7 +239,12 @@ function resolveRepo(target: CliTarget, cwd: string): RepoConfig {
       list.find((r) => r.name.toLowerCase() === q) ?? list.find((r) => samePath(r.path, override));
     if (!found) {
       const names = list.map((r) => r.name).join(', ') || '(none)';
-      throw new CliError(`Unknown repository "${override}". Registered: ${names}`);
+      const looksLikePath = /[\\/]/.test(override);
+      throw new CliError(
+        `Unknown repository "${override}". Registered: ${names}${
+          looksLikePath ? '. To register this folder: pass --add-repo, or run `ow repo add <path>` first.' : ''
+        }`
+      );
     }
     return found;
   }
@@ -203,7 +255,7 @@ function resolveRepo(target: CliTarget, cwd: string): RepoConfig {
   }
   if (target.repoPath) {
     throw new CliError(
-      `Not a registered OpenWhisperer repository: ${target.repoPath}. Add it in the app or pass --repo <name>.`
+      `Not a registered OpenWhisperer repository: ${target.repoPath}. Pass --add-repo to register it (or run \`ow repo add\`), or pass --repo <name>.`
     );
   }
   throw new CliError('Not inside a git repository. Run ow from a repository, or pass --repo <name>.');
@@ -481,7 +533,17 @@ async function handleRun(req: CliRequest): Promise<CliAck> {
   const target = requireTarget(req);
   const prompt = requirePrompt(req);
   const invoking = findSession(req.sessionId);
-  const repo = resolveRepo(target, req.cwd);
+  let repo: RepoConfig;
+  let registered: string | null = null;
+  try {
+    repo = resolveRepo(target, req.cwd);
+  } catch (error) {
+    // `--add-repo`: register the folder, then launch in it.
+    if (!(error instanceof CliError) || !target.register || target.mode === 'same_session') throw error;
+    const result = await registerRepo(target.register);
+    repo = result.repo;
+    registered = result.message;
+  }
   const repoId = requireRepoId(repo);
   const worktreePath = resolveWorktree(target, repo);
   const launch = resolveLaunch(target, repo, invoking);
@@ -551,14 +613,16 @@ async function handleRun(req: CliRequest): Promise<CliAck> {
       ? sessionAccount(get(settings).accounts, launched.accountId, launched.provider ?? launch.provider)
       : undefined;
   const onAccount = account ? ` on account "${account.label}"` : '';
+  await flushCliStatus();
   return {
     ok: true,
     kind: 'run',
-    message: parked
+    message: (registered ? `${registered}\n` : '') + (parked
       ? req.waitForIdle
         ? `Session queued in ${repo.name}${where}${onAccount} — starts when the worktree is idle`
         : `Session queued in ${repo.name}${where}${onAccount} — the account's usage window is exhausted; it starts at reset`
-      : `Started session in ${repo.name}${where}${onAccount}`,
+      : `Started session in ${repo.name}${where}${onAccount}`),
+    ...(registered ? { registered } : {}),
     sessionId,
     repo: repo.name,
     cwd: worktreePath ?? repo.path,
@@ -860,6 +924,366 @@ async function handleAccounts(req: CliRequest): Promise<CliAck> {
   };
 }
 
+// ---------------------------------------------------------------------------
+// Repositories (`ow repo add|remove`, `ow run --add-repo`)
+// ---------------------------------------------------------------------------
+
+/** The CLI sends forward-slash paths; store Windows paths the way the folder picker does. */
+function nativePath(p: string): string {
+  return /^[A-Za-z]:\//.test(p) || p.startsWith('//') ? p.replace(/\//g, '\\') : p;
+}
+
+function repoSummary(r: RepoConfig) {
+  return { id: r.id ?? null, name: r.name, path: r.path, githubUrl: r.github_url ?? null, ghUser: r.gh_user ?? null };
+}
+
+/** Owner segment of a normalized GitHub URL ("https://host/owner/repo"). */
+function githubUrlOwner(url: string): string | null {
+  const parts = url.split('/').filter(Boolean);
+  return parts.length >= 4 ? parts[2] : null;
+}
+
+/**
+ * What the repository view does right after a repo is added by hand: detect the
+ * GitHub remote, then pin the logged-in gh account whose name matches its owner.
+ * Best-effort; failures leave the fields unset, as in the app.
+ */
+async function detectGithubDefaults(repoId: string, path: string): Promise<void> {
+  try {
+    const url = await invoke<string | null>('detect_github_url', { repoPath: path });
+    if (!url) return;
+    const updates: Partial<RepoConfig> = { github_url: url };
+    try {
+      const gh = await invoke<{ installed: boolean; accounts: { username: string }[] }>('list_gh_accounts');
+      const owner = githubUrlOwner(url)?.toLowerCase();
+      const match = owner ? gh.accounts.find((a) => a.username.toLowerCase() === owner) : undefined;
+      if (match) updates.gh_user = match.username;
+    } catch {
+      /* gh missing: same as the app, no account pinned */
+    }
+    const index = get(repos).list.findIndex((r) => r.id === repoId);
+    if (index >= 0) await repos.updateRepo(index, updates);
+  } catch (error) {
+    console.warn('[cli-inbox] GitHub remote detection failed:', error);
+  }
+}
+
+/**
+ * Register a folder as a repository with the same defaults as adding it by hand
+ * (`add_repo` + GitHub detection). Safe to repeat: an already registered path is
+ * reported, not added twice. Refuses a subfolder or linked worktree of a git repo
+ * (sessions there already resolve to the main checkout) and a duplicate name.
+ */
+async function registerRepo(spec: RepoSpec): Promise<{ repo: RepoConfig; changed: boolean; message: string }> {
+  const raw = typeof spec?.path === 'string' ? spec.path.trim() : '';
+  if (!raw) throw new CliError('Missing repository path');
+  const path = nativePath(raw);
+  const list = get(repos).list;
+
+  const existing = list.find((r) => samePath(r.path, path));
+  if (existing) {
+    return { repo: existing, changed: false, message: `Already registered: "${existing.name}" (${existing.path})` };
+  }
+  if (!(await invoke<boolean>('path_is_dir', { path }))) throw new CliError(`Not a folder: ${path}`);
+  if (spec.repoPath && !samePath(spec.repoPath, path)) {
+    if (spec.worktreePath && samePath(spec.worktreePath, path)) {
+      const main = list.find((r) => samePath(r.path, spec.repoPath!));
+      throw new CliError(
+        `${path} is a worktree of ${nativePath(spec.repoPath)}${main ? ` (registered as "${main.name}")` : ''}; register the main checkout instead — sessions in its worktrees belong to it.`
+      );
+    }
+    throw new CliError(`${path} is inside the git repository ${nativePath(spec.repoPath)}; register the repository root instead.`);
+  }
+
+  const name = spec.name?.trim() || basename(path);
+  const clash = list.find((r) => r.name.toLowerCase() === name.toLowerCase());
+  if (clash) {
+    throw new CliError(`A repository named "${clash.name}" is already registered (${clash.path}). Pass --name <another name>.`);
+  }
+
+  await repos.addRepo(path, name);
+  const created = get(repos).list.find((r) => samePath(r.path, path));
+  if (!created?.id) throw new CliError(`Registering ${path} failed; check the app log`);
+  await detectGithubDefaults(created.id, path);
+  const repo = get(repos).list.find((r) => r.id === created.id) ?? created;
+  return {
+    repo,
+    changed: true,
+    message: `Registered repository "${repo.name}" (${repo.path})${
+      spec.repoPath ? '' : ' — not a git repository: worktrees, branches and PR features will not work there'
+    }`,
+  };
+}
+
+async function handleRepoAdd(req: CliRequest): Promise<CliAck> {
+  if (!req.repoSpec) throw new CliError('Missing repository path');
+  const { repo, changed, message } = await registerRepo(req.repoSpec);
+  return { ok: true, kind: 'repo_add', message, changed, repo: repoSummary(repo) };
+}
+
+/** Does this session work in `repo` (by id, or by a cwd in the checkout or one of its worktrees)? */
+function sessionInRepo(s: SdkSession, repo: RepoConfig): boolean {
+  if (repo.id && s.repoId === repo.id) return true;
+  if (!s.cwd) return false;
+  const cwd = normalizeScopePath(s.cwd);
+  const root = normalizeScopePath(repo.path);
+  return cwd === root || cwd.startsWith(`${root}/`) || cwd.startsWith(`${root}-worktrees/`);
+}
+
+/**
+ * Unregister a repository (its files are untouched). Refused while live sessions
+ * work in it unless forced — they would lose their repo link (icon, PR detection,
+ * validation settings). Never applied late: a stale removal must not fire on launch.
+ */
+async function handleRepoRemove(req: CliRequest): Promise<CliAck> {
+  const q = (req.repo ?? '').trim();
+  if (!q) throw new CliError('Missing repository name or path');
+  const list = get(repos).list;
+  const ql = q.toLowerCase();
+  const index = list.findIndex((r) => r.name.toLowerCase() === ql || samePath(r.path, nativePath(q)));
+  if (index < 0) {
+    throw new CliError(`Unknown repository "${q}". Registered: ${list.map((r) => r.name).join(', ') || '(none)'}`);
+  }
+  const repo = list[index];
+  const live = get(sdkSessions).filter((s) => sessionInRepo(s, repo));
+  if (live.length > 0 && !req.force) {
+    throw new CliError(
+      `${live.length} live session${live.length === 1 ? ' works' : 's work'} in "${repo.name}" (${live
+        .slice(0, 5)
+        .map((s) => `${s.id.slice(0, 8)} "${sessionName(s)}"`)
+        .join(', ')}). Archive them first, or pass --force to remove the repository anyway.`
+    );
+  }
+  const scheduled = get(schedules).filter(
+    (sc) =>
+      (sc.target.kind === 'session' && sc.target.repoId === repo.id) ||
+      (sc.target.kind === 'message' && sc.target.fallback?.repoId === repo.id)
+  ).length;
+  await repos.removeRepo(index);
+  return {
+    ok: true,
+    kind: 'repo_remove',
+    message: `Removed repository "${repo.name}" (${repo.path}) from OpenWhisperer; its files are untouched${
+      scheduled ? `. Warning: ${scheduled} schedule${scheduled === 1 ? '' : 's'} target it and will fail until it is registered again` : ''
+    }`,
+    repo: repoSummary(repo),
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Driving other sessions (`ow send|stop|archive`)
+// ---------------------------------------------------------------------------
+
+/** The live session a full id or unique id prefix names. */
+function findTargetSession(raw: string | undefined): SdkSession {
+  const q = (raw ?? '').trim();
+  if (!q) throw new CliError('Missing session id');
+  const all = get(sdkSessions);
+  const exact = all.find((s) => s.id === q);
+  if (exact) return exact;
+  const matches = all.filter((s) => s.id.startsWith(q));
+  if (matches.length === 0) {
+    throw new CliError(
+      `No live session with id ${q}. Archived sessions can't be driven (reopen one in the app); see \`ow status\` or \`ow sessions\`.`
+    );
+  }
+  if (matches.length > 1) {
+    throw new CliError(
+      `Ambiguous session id prefix ${q} (${matches.length} match: ${matches
+        .slice(0, 5)
+        .map((s) => `${s.id.slice(0, 12)} "${sessionName(s)}"`)
+        .join(', ')}${matches.length > 5 ? ', …' : ''}). Use more characters.`
+    );
+  }
+  return matches[0];
+}
+
+function describeSession(s: SdkSession): string {
+  return `"${sessionName(s)}" (${s.id})`;
+}
+
+/** First line of the prompt that started the session's current (or last) turn. */
+function currentTurnPrompt(s: SdkSession): string | null {
+  for (let i = s.messages.length - 1; i >= 0; i--) {
+    const m = s.messages[i];
+    if (m.type === 'user' && !m.queued && !m.parentToolUseId) return firstLine(m.content ?? '', 80) || null;
+  }
+  return null;
+}
+
+/** How far down an agent-to-agent chain a send from `invoking` would be (1 = first hop). */
+function nextHop(invoking: SdkSession | undefined): number {
+  if (!invoking) return 1;
+  for (let i = invoking.messages.length - 1; i >= 0; i--) {
+    const m = invoking.messages[i];
+    if (m.type === 'user' && !m.queued && !m.parentToolUseId) return (m.sentBy?.hop ?? 0) + 1;
+  }
+  return 1;
+}
+
+/**
+ * Send-time provenance for an `ow send` turn, like the schedule notice:
+ * descriptive only, so the receiving agent knows the words aren't the user's.
+ */
+function agentMessageNotice(invoking: SdkSession | undefined): string {
+  const lines = invoking
+    ? [
+        'This message was sent by another agent session through the OpenWhisperer `ow` CLI. The user did not type it.',
+        '',
+        `Sender: "${sessionName(invoking)}" (session ${invoking.id})`,
+      ]
+    : ['This message was sent through the OpenWhisperer `ow` CLI from a terminal or script, not typed in the app.'];
+  return `<system-message>\n${lines.join('\n')}\n</system-message>`;
+}
+
+/**
+ * `ow send <id>`: a follow-up turn in another session, marked as agent-sent in the
+ * transcript. Idle → sent now; working → queued until its turn ends (same rail as
+ * "send when this session is idle", visible as a ghost bubble Simon can cancel);
+ * blocked on the user (question / plan / permission) → refused unless `--queue`,
+ * since only the user can answer those. Never to the invoking session itself.
+ */
+async function handleSend(req: CliRequest): Promise<CliAck> {
+  const prompt = requirePrompt(req);
+  const target = findTargetSession(req.targetSessionId);
+  if (req.sessionId && target.id === req.sessionId) {
+    throw new CliError('That is the session running this command. To queue a follow-up for yourself, use `ow run --same-session`.');
+  }
+  const invoking = findSession(req.sessionId);
+  const hop = nextHop(invoking);
+  if (hop > MAX_AGENT_HOPS) {
+    throw new CliError(
+      `Refused: this would be agent-to-agent message #${hop} in a row with no turn from the user in between (limit ${MAX_AGENT_HOPS}). Stop and report back to the user instead.`
+    );
+  }
+
+  const before = cliSessionStatus(target);
+  if (target.contextOverflow) {
+    throw new CliError(`Session ${describeSession(target)} ran out of context and can't continue; the user has to fork it or start fresh.`);
+  }
+  if (before.state === 'draft') {
+    throw new CliError(`Session ${describeSession(target)} hasn't been launched yet (${target.status}); only the user can start it in the app.`);
+  }
+  if (before.state === 'queued') {
+    throw new CliError(
+      `Session ${describeSession(target)} is queued and hasn't started (${before.queueReason ?? 'waiting'}); send once it runs (\`ow wait ${target.id.slice(0, 8)}\`).`
+    );
+  }
+  if (before.waitingFor && !req.queue) {
+    throw new CliError(
+      `Session ${describeSession(target)} is waiting for the user (${before.waitingFor.kind}: "${before.waitingFor.summary}"). Only the user can answer that in the app. Pass --queue to send your message after that turn ends.`
+    );
+  }
+
+  const sentBy: MessageSender = {
+    via: 'cli',
+    ...(invoking ? { sessionId: invoking.id, sessionName: sessionName(invoking) } : {}),
+    hop,
+  };
+  const parkedBefore = parkedTurnsOf(target).length;
+  const cursor = target.messages.length;
+  await sdkSessions.queueTurnAfterSessions(target.id, prompt, undefined, 'session', undefined, {
+    systemNotice: agentMessageNotice(invoking),
+    sentBy,
+  });
+  await flushCliStatus();
+
+  const after = findSession(target.id) ?? target;
+  const queued = parkedTurnsOf(after).length > parkedBefore;
+  const ahead = parkedBefore;
+  const why = before.waitingFor
+    ? `it is waiting for the user (${before.waitingFor.kind})`
+    : before.state === 'working'
+      ? 'it is working'
+      : ahead > 0
+        ? `${ahead} queued turn${ahead === 1 ? ' is' : 's are'} ahead of it`
+        : 'its usage window is exhausted';
+  return {
+    ok: true,
+    kind: 'send',
+    message: queued
+      ? `Queued for session ${describeSession(after)} — ${why}; it is sent when the session is free${ahead > 0 && !why.includes('ahead') ? ` (${ahead} queued turn${ahead === 1 ? '' : 's'} ahead)` : ''}`
+      : `Sent to session ${describeSession(after)}`,
+    sessionId: after.id,
+    queued,
+    cursor,
+    status: cliSessionStatus(after),
+  };
+}
+
+/**
+ * `ow stop <id>`: interrupt the session's running turn (same as its Stop button;
+ * the session stays, idle). Refuses the invoking session unless `--self`.
+ * Nothing running → ok with `stopped: false`, so a repeat is harmless.
+ */
+async function handleStop(req: CliRequest): Promise<CliAck> {
+  const target = findTargetSession(req.targetSessionId);
+  if (req.sessionId && target.id === req.sessionId && !req.self) {
+    throw new CliError('That is the session running this command. Pass --self to stop your own turn.');
+  }
+  const before = cliSessionStatus(target);
+  if (before.state !== 'working' && before.state !== 'waiting') {
+    return {
+      ok: true,
+      kind: 'stop',
+      message: `Nothing to stop: session ${describeSession(target)} is ${before.state}`,
+      sessionId: target.id,
+      stopped: false,
+      status: before,
+    };
+  }
+  const turn = currentTurnPrompt(target);
+  await sdkSessions.stopQuery(target.id);
+  await flushCliStatus();
+  const after = findSession(target.id) ?? target;
+  const pending = cliSessionStatus(after).pendingTurns;
+  return {
+    ok: true,
+    kind: 'stop',
+    message: `Stopped the running turn of session ${describeSession(after)}${turn ? ` — the turn started with "${turn}"` : ''}${
+      before.waitingFor ? ` (it was waiting for the user: ${before.waitingFor.kind})` : ''
+    }${pending > 0 ? `. ${pending} queued turn${pending === 1 ? '' : 's'} will now be sent` : ''}`,
+    sessionId: after.id,
+    stopped: true,
+    status: cliSessionStatus(after),
+  };
+}
+
+/**
+ * `ow archive <id>`: close the session into the archive (the app's close/archive).
+ * A running turn is refused unless `--force`, which stops it first. Refuses the
+ * invoking session unless `--self`.
+ */
+async function handleArchive(req: CliRequest): Promise<CliAck> {
+  const target = findTargetSession(req.targetSessionId);
+  if (req.sessionId && target.id === req.sessionId && !req.self) {
+    throw new CliError('That is the session running this command. Pass --self to archive your own session.');
+  }
+  const before = cliSessionStatus(target);
+  const running = before.state === 'working' || before.state === 'waiting';
+  if (running && !req.force) {
+    throw new CliError(
+      `Session ${describeSession(target)} is ${before.state}. Stop it first (\`ow stop\`), or pass --force to stop and archive it.`
+    );
+  }
+  const name = describeSession(target);
+  const hadMessages = target.messages.length > 0;
+  if (running) await sdkSessions.stopQuery(target.id);
+  await sdkSessions.closeSession(target.id);
+  await flushCliStatus();
+  return {
+    ok: true,
+    kind: 'archive',
+    message: hadMessages
+      ? `Archived session ${name}${running ? ' (its running turn was stopped)' : ''}${
+          before.queuedTurns > 0 ? `; ${before.queuedTurns} queued turn${before.queuedTurns === 1 ? '' : 's'} dropped` : ''
+        }. Reopen it from the app's Archive.`
+      : `Closed session ${name}; it had no messages, so nothing was archived`,
+    sessionId: target.id,
+    archived: hadMessages,
+  };
+}
+
 async function handlePing(req: CliRequest): Promise<CliAck> {
   const version = await getVersion().catch(() => 'unknown');
   const invoking = findSession(req.sessionId);
@@ -898,6 +1322,16 @@ async function handle(req: CliRequest): Promise<CliAck> {
     case 'quick_action':
     case 'chip':
       return handleListEdit(req, req.kind);
+    case 'repo_add':
+      return handleRepoAdd(req);
+    case 'repo_remove':
+      return handleRepoRemove(req);
+    case 'send':
+      return handleSend(req);
+    case 'stop':
+      return handleStop(req);
+    case 'archive':
+      return handleArchive(req);
     default:
       throw new CliError(`Unknown request kind "${String(req.kind)}"`);
   }
@@ -958,6 +1392,7 @@ export function startCliInbox(): () => void {
   if (started && currentTeardown) return currentTeardown;
   started = true;
 
+  const stopStatus = startCliStatus();
   void poll();
   let intervalId: ReturnType<typeof setInterval> | null = null;
   if (typeof window !== 'undefined') {
@@ -969,6 +1404,7 @@ export function startCliInbox(): () => void {
     started = false;
     currentTeardown = null;
     if (intervalId != null) clearInterval(intervalId);
+    stopStatus();
   };
   return currentTeardown;
 }

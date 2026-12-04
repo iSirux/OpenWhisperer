@@ -1,6 +1,6 @@
 ---
 name: openwhisperer
-description: Schedule a prompt for later, make it recurring, or run it now as a new OpenWhisperer agent session in the current repo/worktree via the `ow` CLI. Use when the user says things like "schedule a follow-up", "do this tomorrow at 9", "tonight", "in 2 hours", "every morning / every weekday / every Monday", "check back later", "run this again next week", "remind me to…", or wants a recurring agent task. Also use to start sessions on specific agent accounts / usage pools ("run these in parallel on different accounts"), choosing by each account's current usage. Also use to read recent OpenWhisperer sessions and their transcripts (workflow reviews, "what did the agents do this week"), to drop findings into the user's Pile for later, or to add/remove quick actions and prompt chips.
+description: Schedule a prompt for later, make it recurring, or run it now as a new OpenWhisperer agent session in the current repo/worktree via the `ow` CLI. Use when the user says things like "schedule a follow-up", "do this tomorrow at 9", "tonight", "in 2 hours", "every morning / every weekday / every Monday", "check back later", "run this again next week", "remind me to…", or wants a recurring agent task. Also use to start and supervise other agent sessions — register a new repository, start sessions in it, watch whether they are working, idle or waiting for the user, wait for them to finish, read their new messages, send them follow-ups, stop or archive them ("start a session in each of these repos and keep an eye on them"). Also use to start sessions on specific agent accounts / usage pools ("run these in parallel on different accounts"), choosing by each account's current usage. Also use to read recent OpenWhisperer sessions and their transcripts (workflow reviews, "what did the agents do this week"), to drop findings into the user's Pile for later, or to add/remove quick actions and prompt chips.
 ---
 
 # OpenWhisperer scheduling (`ow`)
@@ -48,7 +48,7 @@ Prompt goes as the positional argument, via `--prompt-file <path>`, or `-` to re
 - `--same-session`: continue this conversation instead. Only when the user explicitly wants the follow-up *here* ("come back to this chat", "continue here"). If the session is gone by then, a new session is launched in the same worktree.
 - `--new-worktree`: create a fresh worktree for the run (independent branch).
 - If the worktree no longer exists when the schedule fires, the run happens in the main repository checkout instead.
-- `--repo <name>`: only when the user asks for a different repository, or you are not inside a git repo.
+- `--repo <name>`: only when the user asks for a different repository, or you are not inside a git repo. An unregistered folder is refused; add `--add-repo` to register it in the same call (see below).
 - `--model <name>`: only when the user names a model. Short names work — `opus`, `sonnet`, `haiku`, `fable` (Claude) and `astra`, `sol`, `terra`, `luna` (Codex/GPT); a full id like `claude-opus-5-5` works too. **The provider follows from the model**, so `--model astra` runs the session on Codex — there is no separate provider flag. An unknown name is refused with the list of available models.
 - `--effort off|low|medium|high|xhigh|max`: only when the user asks. Defaults to the effort of the session you are in, clamped to what the model supports.
 - `--account <name>`: the agent account (usage pool) to run on — id, label, or a unique part of a label (`ow accounts` lists them). Default: the account of the session you are in, so everything you launch shares your pool. `--account auto` instead lets the app pick at launch (by usage pace when the user has Auto pace on). Without `--model`, the account's provider decides where the session runs. A disabled account, or one the repo does not allow, is refused.
@@ -90,6 +90,35 @@ It lists every account with its live usage: 5h and 7d window % used and reset ti
 
 Pick from the allowed, logged-in accounts with the most headroom, check the model you need has room in its weekly cap, and pass `--account` on each `ow run` / `ow schedule`. Spread a batch across several accounts rather than putting everything on the top one. Each launch's confirmation names the account it got. `ow sessions` shows the account of every session.
 
+## Running and supervising other sessions
+
+Start sessions elsewhere, follow them, talk to them, stop them — without the user clicking in the app:
+
+```
+ow repo list                                        # registered repositories and their paths
+ow repo add <path> [--name <name>]                  # register a folder (safe to repeat)
+ow repo remove <name|path> [--force]                # unregister (files untouched)
+ow run --repo <path> --add-repo "<prompt>"          # register if needed, then start a session there
+ow status [<id>...]                                 # what sessions are doing right now
+ow wait <id> [<id>...] [--all]                      # block until one (or all) finish, then print the reply
+ow transcript <id> --since <cursor>                 # only the messages after a cursor
+ow send <id> "<message>" [--queue]                  # follow-up turn in another session
+ow stop <id>                                        # interrupt its running turn
+ow archive <id> [--force]                           # close it into the archive
+```
+
+Ids are full ids or a unique prefix (`ow run` prints the new session's id; `ow status` lists them).
+
+- **`ow repo add`** registers a folder with the same defaults as adding it in the app (all accounts allowed, GitHub remote and gh account detected). Adding an already registered folder just says so. It refuses a subfolder or a linked worktree of a git repo (register the main checkout) and a name already taken (`--name`). `ow run --add-repo` does the same inside the launch, for the `--repo` folder or the repo you are in. Example: `ow run --repo F:\Repos\downsince --add-repo "Set up the project skeleton per README.md"`.
+- **`ow status`** prints one line per session: state, last activity, message count, repo, name, and what it waits for or the start of its last reply. States: `working` · `waiting` (blocked on the user: a question, a plan to approve, a permission prompt) · `idle` (turn finished) · `failed` · `queued` (launched, not started: usage window, schedule, busy worktree) · `draft` · `archived` · `closed`. Cheap; fine to call in a loop. Example: `ow status 2b8a`.
+- **`ow wait`** blocks until the session is idle with nothing queued, waits for the user, fails or is archived, then prints its last reply (cut to 1500 chars; `--full` for all) and a cursor. With several ids it returns when the first one settles; `--all` waits for every one. Example: `ow wait 2b8a 5203 --all`.
+- **`ow transcript --since <cursor>`** prints only what came after that cursor (from `ow wait`, `ow status --json`, or the end of a previous transcript) and the next cursor. `--last N` keeps the last N entries. Example: `ow transcript 2b8a --since 57`.
+- **`ow send`** puts a follow-up turn into another session. Idle → sent now. Working → queued and sent when its turn ends (the user sees it as a queued bubble and can cancel it). Waiting for the user → refused, because only the user answers questions, plans and permission prompts; `--queue` sends it after that turn instead. The transcript marks the message as sent by your session, and the receiving agent is told it came from an agent. Example: `ow send 2b8a "Also add a CI workflow that runs the tests."`.
+- **`ow stop`** interrupts the running turn (the session stays, idle) and names what it stopped; nothing running is reported, not an error. Example: `ow stop 2b8a`.
+- **`ow archive`** closes a session into the app's Archive (the user can reopen it). A working session is refused unless `--force`. Example: `ow archive 2b8a`.
+
+A supervision loop: start each session with `ow run`, note the ids, then `ow wait <ids...>`; read the reply, `ow send` a follow-up or report to the user; repeat. When a session is `waiting`, tell the user what it asks — don't try to answer for them.
+
 ## Reviewing sessions and leaving findings
 
 For workflow reviews ("how did the agents do this week?"), read the user's sessions and leave findings where the user will act on them:
@@ -116,3 +145,9 @@ ow chip list | add "<text>" | remove "<text>"
 - Times are the user's local wall clock. No timezone flags.
 - To change a schedule's wording, use `ow update`, not `cancel` + `schedule`: that keeps its id, cadence and run history. Changing the timing still needs cancel + schedule.
 - `ow show` on an app older than the CLI prints "does not report prompts": the app needs updating, the schedule is fine.
+- `ow wait` waits 100 seconds by default, under the Bash tool's 2-minute limit. Exit 4 means it timed out and the sessions are still working: just run it again. For longer waits raise both `--timeout` and the Bash tool timeout. Exit 1 with "not running" means the app is closed and nothing will progress.
+- `ow send`, `ow stop`, `ow archive` and `ow repo remove` need the app running and fail at once otherwise; nothing is left to fire later. `ow repo add` is kept and applied on the next launch.
+- You can't send to, stop, archive or wait on the session you are in: use `ow run --same-session` for your own follow-up; `ow stop --self` / `ow archive --self` exist but are rarely right.
+- Agents messaging each other in a chain with no user turn in between are cut off after 4 hops. If you hit that, stop and report to the user.
+- Never approve a plan or a permission prompt, or answer a question, on another session's behalf — the CLI can't, by design. Report it to the user.
+- `ow wait` on a session you just messaged waits for that message's turn too: a queued turn about to go out counts as still working.

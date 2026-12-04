@@ -86,6 +86,10 @@ pub struct PersistedSdkMessage {
     /// Id of the parked turn this ghost bubble belongs to
     #[serde(default)]
     pub queued_turn_id: Option<String>,
+    /// Who sent a user turn the user didn't type in the app (`ow send` from another
+    /// agent session or a terminal). Opaque JSON, frontend-owned (`MessageSender`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sent_by: Option<serde_json::Value>,
     pub timestamp: u64,
 }
 

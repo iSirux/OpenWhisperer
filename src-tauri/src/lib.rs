@@ -264,6 +264,9 @@ fn shutdown_app(app: &tauri::AppHandle) {
     let meetings: tauri::State<Arc<meeting::MeetingManager>> = app.state();
     meetings.shutdown();
 
+    // `ow wait` / `ow status`: no live status once the app is gone.
+    commands::cli_cmds::remove_cli_status();
+
     let sidecar: tauri::State<Arc<SidecarManager>> = app.state();
     sidecar.shutdown();
     // Free the local model's VRAM (the Windows job object is the backstop
@@ -631,6 +634,7 @@ pub fn run() {
             // --- `ow` CLI inbox ---
             cli_cmds::take_cli_requests,
             cli_cmds::write_cli_ack,
+            cli_cmds::write_cli_status,
             cli_cmds::path_is_dir,
             cli_cmds::get_cli_status,
             cli_cmds::install_cli,

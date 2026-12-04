@@ -186,6 +186,28 @@ pub fn write_cli_ack(id: String, ack: serde_json::Value) -> Result<(), String> {
         .map_err(|e| format!("Failed to write ack: {}", e))
 }
 
+/// Live session status for `ow status` / `ow wait`, kept in the inbox dir (the
+/// CLI already finds that dir; `take_cli_requests` ignores the file).
+const STATUS_FILE: &str = "status.json";
+
+/// Replace the live status snapshot (written by `stores/cliStatus.ts` whenever a
+/// session's state changes, plus a heartbeat). Opaque JSON, frontend-owned.
+#[tauri::command]
+pub fn write_cli_status(status: serde_json::Value) -> Result<(), String> {
+    let dir = inbox_dir();
+    fs::create_dir_all(&dir).map_err(|e| format!("Failed to create inbox dir: {}", e))?;
+    let content =
+        serde_json::to_string(&status).map_err(|e| format!("Failed to serialize status: {}", e))?;
+    atomic_write(&dir.join(STATUS_FILE), &content)
+        .map_err(|e| format!("Failed to write status: {}", e))
+}
+
+/// Remove the status snapshot on a clean exit, so `ow wait` knows at once that
+/// nothing will progress (after a crash the CLI goes by the heartbeat's age).
+pub fn remove_cli_status() {
+    let _ = fs::remove_file(inbox_dir().join(STATUS_FILE));
+}
+
 /// Does this path exist and is it a directory? Used by the schedule driver to
 /// detect a worktree that vanished before its schedule fired.
 #[tauri::command]

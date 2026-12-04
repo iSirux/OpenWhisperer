@@ -236,7 +236,23 @@ export interface SdkMessage {
   queued?: 'session_idle' | 'repo_idle' | 'reset_5h' | 'at_time';
   /** `RateLimitedState.id` of the parked turn this ghost bubble belongs to (several can be parked at once). */
   queuedTurnId?: string;
+  /** Set on a user turn the user didn't type in the app: sent with `ow send` by another agent session (or a terminal). */
+  sentBy?: MessageSender;
   timestamp: number;
+}
+
+/**
+ * Who sent a user turn through the `ow` CLI (`ow send`). Shown on the message so
+ * the user can tell their own words from an agent's, and used to stop agents from
+ * messaging each other in an endless chain (`hop`).
+ */
+export interface MessageSender {
+  via: 'cli';
+  /** The sending agent session; absent when `ow send` ran outside any session (a terminal). */
+  sessionId?: string;
+  sessionName?: string;
+  /** Agent-to-agent hops since a turn the user typed: 1 = sent by a session the user prompted. */
+  hop: number;
 }
 
 export interface SdkUsage {
@@ -3237,8 +3253,9 @@ function createSdkSessionsStore() {
      * @param opts.systemNotice - Framing prepended to the sent prompt but NOT to the
      *   transcript message (same send-time-only treatment as SCREENSHOT_PROMPT_NOTICE).
      *   Used by native scheduling to tell the agent the turn came from a schedule.
+     * @param opts.sentBy - Marks the transcript message as sent through `ow send`.
      */
-    async sendPrompt(id: string, prompt: string, images?: SdkImageContent[], opts?: { systemNotice?: string }): Promise<void> {
+    async sendPrompt(id: string, prompt: string, images?: SdkImageContent[], opts?: { systemNotice?: string; sentBy?: MessageSender }): Promise<void> {
       update(sessions =>
         sessions.map(s =>
           s.id === id
@@ -3294,7 +3311,7 @@ function createSdkSessionsStore() {
                 ...s,
                 status: 'querying' as const,
                 lastActivityAt: Date.now(),
-                messages: [...s.messages, { type: 'user' as const, content: prompt, images, timestamp: Date.now() }],
+                messages: [...s.messages, { type: 'user' as const, content: prompt, images, ...(opts?.sentBy ? { sentBy: opts.sentBy } : {}), timestamp: Date.now() }],
                 aiMetadata: clearCompletionMetadata(s.aiMetadata),
                 // New turn supersedes any prior semi-stop: reset subagent tracking so a stale
                 // deferred completion (or a prior turn's subagent_stop) can't fire against it.
@@ -4507,8 +4524,18 @@ function createSdkSessionsStore() {
      * queueTurnForWindow, the session's own status is left untouched: a still-running query on
      * this session keeps the scope busy, so the parked turn fires right after it completes
      * instead of interrupting it.
+     *
+     * `opts` is passed through to `sendPrompt` (send-time notice, sender); when the turn
+     * parks, the notice is folded into the parked prompt and the sender goes on the ghost.
      */
-    async queueTurnAfterSessions(id: string, prompt: string, images?: SdkImageContent[], scope: AfterSessionsScope = 'worktree', action?: 'compact'): Promise<void> {
+    async queueTurnAfterSessions(
+      id: string,
+      prompt: string,
+      images?: SdkImageContent[],
+      scope: AfterSessionsScope = 'worktree',
+      action?: 'compact',
+      opts?: { systemNotice?: string; sentBy?: MessageSender },
+    ): Promise<void> {
       const sessions = get({ subscribe });
       const session = sessions.find(s => s.id === id);
       if (!session) return;
@@ -4524,20 +4551,21 @@ function createSdkSessionsStore() {
         session.status !== 'initializing'
       ) {
         if (action === 'compact') await this.compactSession(id);
-        else await this.sendPrompt(id, prompt, images);
+        else await this.sendPrompt(id, prompt, images, opts);
         return;
       }
 
       const provider = session.provider ?? getProviderForModel(session.model);
       const now = Date.now();
       const turnId = newParkedTurnId();
+      const notice = opts?.systemNotice?.trim();
       update(list =>
         list.map(s =>
           s.id === id
             ? {
                 ...s,
                 lastActivityAt: now,
-                messages: [...s.messages, { type: 'user' as const, content: prompt, images, queued: scope === 'session' ? ('session_idle' as const) : ('repo_idle' as const), queuedTurnId: turnId, timestamp: now }],
+                messages: [...s.messages, { type: 'user' as const, content: prompt, images, queued: scope === 'session' ? ('session_idle' as const) : ('repo_idle' as const), queuedTurnId: turnId, ...(opts?.sentBy ? { sentBy: opts.sentBy } : {}), timestamp: now }],
                 parkedTurns: [
                   ...parkedTurnsOf(s),
                   {
@@ -4545,7 +4573,8 @@ function createSdkSessionsStore() {
                     reason: 'after_sessions' as const,
                     provider,
                     scope,
-                    prompt,
+                    // The ghost shows the bare prompt; the agent gets the notice with it.
+                    prompt: notice ? `${notice}\n\n${prompt}` : prompt,
                     images,
                     action,
                     queuedAt: now,

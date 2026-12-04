@@ -1,6 +1,7 @@
-//! `ow sessions` and `ow transcript`: read-only views of the app's agent
-//! sessions, read straight from its files (no app round trip, works while the
-//! app is closed).
+//! `ow sessions`, `ow transcript` and `ow repo list`: read-only views of the
+//! app's agent sessions and repositories, read straight from its files (no app
+//! round trip, works while the app is closed). `ow status` / `ow wait` (see
+//! `watch.rs`) use the row loading and the session-file tail from here.
 //!
 //! Sources, both written by the app:
 //! - live sessions: `sessions[-dev]/index.json` + `sessions[-dev]/data/<id>.json`
@@ -51,6 +52,62 @@ struct RepoConf {
     id: Option<String>,
     name: String,
     path: String,
+    #[serde(default)]
+    active: Option<bool>,
+    #[serde(default)]
+    github_url: Option<String>,
+    #[serde(default)]
+    gh_user: Option<String>,
+}
+
+/// One registered repository as `ow repo list` reports it.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RepoInfo {
+    pub id: Option<String>,
+    pub name: String,
+    pub path: String,
+    /// Shown in pickers and eligible for auto-select (unset = active)
+    pub active: bool,
+    pub github_url: Option<String>,
+    /// gh account sessions in it run as (`null` = gh's active account)
+    pub gh_user: Option<String>,
+}
+
+/// The registered repositories, in the app's order.
+pub fn registered_repos(data: &AppData) -> Result<Vec<RepoInfo>, String> {
+    let path = data.config_file();
+    let config: Config = read_json(&path)?
+        .ok_or_else(|| format!("{} does not exist yet (has OpenWhisperer run?)", path.display()))?;
+    Ok(config
+        .repos
+        .into_iter()
+        .map(|r| RepoInfo {
+            id: r.id,
+            name: r.name,
+            path: r.path,
+            active: r.active.unwrap_or(true),
+            github_url: r.github_url.filter(|u| !u.is_empty()),
+            gh_user: r.gh_user.filter(|u| !u.is_empty()),
+        })
+        .collect())
+}
+
+/// Repository names for rows that come from elsewhere (the live status snapshot).
+pub struct RepoLookup(Repos);
+
+impl RepoLookup {
+    pub fn load(data: &AppData) -> Self {
+        Self(Repos::load(data))
+    }
+
+    /// The registered repository a session belongs to: by repo id, else by its cwd.
+    pub fn name(&self, repo_id: Option<&str>, cwd: Option<&str>) -> Option<String> {
+        repo_id
+            .and_then(|id| self.0.by_id(id))
+            .or_else(|| cwd.and_then(|c| self.0.for_path(c)))
+            .map(|r| r.name.clone())
+    }
 }
 
 #[derive(Deserialize)]
@@ -589,6 +646,12 @@ fn load_rows(data: &AppData, repos: &Repos) -> Result<Vec<SessionRow>, String> {
     Ok(rows)
 }
 
+/// Every agent session the app's indexes know, live and archived (index data
+/// only; live rows have `details_available: false`).
+pub fn all_rows(data: &AppData) -> Result<Vec<SessionRow>, String> {
+    load_rows(data, &Repos::load(data))
+}
+
 // ---------------------------------------------------------------------------
 // `ow sessions`
 // ---------------------------------------------------------------------------
@@ -773,6 +836,10 @@ pub struct TranscriptOptions {
     pub detail: Detail,
     /// 0 = no truncation
     pub max_chars: usize,
+    /// Only messages at or after this cursor (a previous read's `cursor`)
+    pub since: Option<usize>,
+    /// Only the last N entries (after the other filters)
+    pub last: Option<usize>,
 }
 
 #[derive(Serialize)]
@@ -801,6 +868,11 @@ fn is_zero(n: &usize) -> bool {
 pub struct Transcript {
     pub session: SessionRow,
     pub messages: Vec<TranscriptEntry>,
+    /// Pass as `--since` next time to get only what came after this read.
+    pub cursor: usize,
+    /// The `--since` this read started from (the text header is one line then)
+    #[serde(skip)]
+    pub since: Option<usize>,
 }
 
 /// Find a session by full id or unique prefix in both indexes.
@@ -827,7 +899,13 @@ fn find_row(rows: Vec<SessionRow>, query: &str) -> Result<SessionRow, String> {
 
 pub fn transcript(data: &AppData, query: &str, opts: &TranscriptOptions) -> Result<Transcript, String> {
     let repos = Repos::load(data);
-    let mut row = find_row(load_rows(data, &repos)?, query)?;
+    let mut row = match find_row(load_rows(data, &repos)?, query) {
+        Ok(row) => row,
+        // A session launched moments ago has a data file before the debounced
+        // index save lists it (its full id comes from `ow run` / `ow status`).
+        Err(_) if data.live_session(query.trim()).exists() => unindexed_row(query.trim()),
+        Err(err) => return Err(err),
+    };
     let path = session_path(data, &row);
     let file: SessionFile<Message> = read_json(&path)?
         .ok_or_else(|| format!("the session file {} is missing", path.display()))?;
@@ -841,7 +919,7 @@ pub fn transcript(data: &AppData, query: &str, opts: &TranscriptOptions) -> Resu
         }
     };
     let mut messages = Vec::new();
-    for m in &file.messages {
+    for m in file.messages.iter().skip(opts.since.unwrap_or(0)) {
         // Subagent internals are left out: the Agent/Task call stands for them.
         if m.parent_tool_use_id.is_some() {
             continue;
@@ -875,14 +953,86 @@ pub fn transcript(data: &AppData, query: &str, opts: &TranscriptOptions) -> Resu
         };
         messages.extend(item);
     }
+    if let Some(last) = opts.last {
+        let drop = messages.len().saturating_sub(last);
+        messages.drain(..drop);
+    }
     Ok(Transcript {
         session: row,
+        cursor: file.messages.len(),
+        since: opts.since,
         messages,
     })
 }
 
+/// The end of a live session's file, for `ow wait`: how many messages it holds
+/// and the agent's last reply. `Ok(None)` while the file doesn't exist yet.
+pub struct Tail {
+    pub message_count: usize,
+    pub last_reply: Option<String>,
+}
+
+pub fn live_tail(data: &AppData, id: &str) -> Result<Option<Tail>, String> {
+    let Some(file) = read_json::<SessionFile<Message>>(&data.live_session(id))? else {
+        return Ok(None);
+    };
+    let reply = file
+        .messages
+        .iter()
+        .rev()
+        .filter(|m| m.kind == "text" && m.parent_tool_use_id.is_none() && m.queued.is_none())
+        .find_map(|m| m.content.as_deref().map(str::trim).filter(|c| !c.is_empty()));
+    Ok(Some(Tail {
+        message_count: file.messages.len(),
+        last_reply: reply.map(str::to_string),
+    }))
+}
+
+/// A live session not in the index yet (`enrich` fills it from its file).
+fn unindexed_row(id: &str) -> SessionRow {
+    SessionRow {
+        id: id.to_string(),
+        name: None,
+        repo: None,
+        repo_path: None,
+        cwd: None,
+        branch: None,
+        model: None,
+        provider: None,
+        account: None,
+        effort: None,
+        status: String::new(),
+        archived: false,
+        created_at: 0,
+        last_activity_at: None,
+        archived_at: None,
+        user_messages: None,
+        messages: None,
+        schedule: None,
+        pr: None,
+        cost: None,
+        prompt: None,
+        details_available: false,
+    }
+}
+
 pub fn print_transcript(t: &Transcript) {
     let s = &t.session;
+    if let Some(since) = t.since {
+        // Follow-up read: just what's new and the next cursor.
+        print_transcript_messages(t);
+        println!();
+        println!(
+            "--- {} ({}) · {} · messages {since}..{} · next: ow transcript {} --since {}",
+            s.name.as_deref().unwrap_or("(unnamed session)"),
+            short_id(&s.id),
+            if s.archived { "archived" } else { s.status.as_str() },
+            t.cursor,
+            short_id(&s.id),
+            t.cursor
+        );
+        return;
+    }
     println!(
         "{} ({})",
         s.name.as_deref().unwrap_or("(unnamed session)"),
@@ -937,6 +1087,20 @@ pub fn print_transcript(t: &Transcript) {
         );
     }
 
+    print_transcript_messages(t);
+    println!();
+    println!(
+        "--- cursor {} (to read only what comes next: ow transcript {} --since {})",
+        t.cursor,
+        short_id(&s.id),
+        t.cursor
+    );
+}
+
+fn print_transcript_messages(t: &Transcript) {
+    if t.messages.is_empty() && t.since.is_some() {
+        println!("(nothing new)");
+    }
     let mut last_was_tool = false;
     for m in &t.messages {
         let time = m
@@ -1026,7 +1190,7 @@ fn tool_summary(tool: &str, input: Option<&Value>) -> String {
 // ---------------------------------------------------------------------------
 
 /// Keep the first `max` characters, noting how many were cut.
-fn truncate(text: &str, max: usize) -> String {
+pub(crate) fn truncate(text: &str, max: usize) -> String {
     let count = text.chars().count();
     if count <= max {
         return text.to_string();
@@ -1036,7 +1200,7 @@ fn truncate(text: &str, max: usize) -> String {
 }
 
 /// Single-line truncation for table cells.
-fn truncate_plain(text: &str, max: usize) -> String {
+pub(crate) fn truncate_plain(text: &str, max: usize) -> String {
     let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
     if text.chars().count() <= max {
         return text;
@@ -1049,7 +1213,7 @@ fn one_line(text: &str, max: usize) -> String {
     truncate_plain(text, max)
 }
 
-fn short_id(id: &str) -> String {
+pub(crate) fn short_id(id: &str) -> String {
     id.chars().take(8).collect()
 }
 
@@ -1061,7 +1225,7 @@ fn basename(path: &str) -> String {
         .to_string()
 }
 
-fn print_aligned<const N: usize>(rows: &[[String; N]]) {
+pub(crate) fn print_aligned<const N: usize>(rows: &[[String; N]]) {
     let mut widths = [0usize; N];
     for row in rows {
         for (index, cell) in row.iter().enumerate() {
@@ -1103,6 +1267,9 @@ mod tests {
             id: Some(format!("id-{name}")),
             name: name.to_string(),
             path: path.to_string(),
+            active: None,
+            github_url: None,
+            gh_user: None,
         };
         Repos(
             vec![repo("Repos", r"F:\Repos"), repo("Foo", r"F:\Repos\Foo")],

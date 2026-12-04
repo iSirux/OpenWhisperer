@@ -1,4 +1,4 @@
-# `ow` CLI — agent-driven scheduling, session reading, Pile (2026-09, extended 2026-11)
+# `ow` CLI — agent-driven scheduling, session reading and supervision, Pile (2026-09, extended 2026-11 and 2026-12)
 
 A small standalone CLI (`ow`, crate in `cli/`) that coding agents (Claude Code,
 Codex) call from inside a session to schedule prompts in OpenWhisperer: one-shot
@@ -318,3 +318,85 @@ usedPercent, resetsAt }], extraUsage: { usedCents, limitCents } | null } | null,
 headroom: { score, fiveHour, sevenDay, unknown } }] }` for every selectable
 account of each enabled provider. `headroom` is `scoreAccount` from
 `utils/accountAutoSelect.ts`, the recent-launch penalty included.
+
+## Supervising sessions and registering repositories — ow 0.6.0 (2026-12)
+
+Why: an agent that created three repos could not start sessions in them
+(`ow run --repo <path>` refused unregistered folders), and once sessions ran it
+had no way to follow, message or stop them. These commands let one agent drive
+others without the user clicking in the app.
+
+### Live status (`status.json`)
+
+The app writes `<inbox dir>/status.json` (`stores/cliStatus.ts` →
+`write_cli_status`): `{ version: 1, updatedAt, heartbeatMs, sessions: [{ id,
+name, state, status, waitingFor: { kind: question|plan|permission, summary } |
+null, messageCount, lastActivityAt, cwd, repoId, model, provider, pendingTurns,
+queuedTurns, backgroundTasks, queueReason, lastText, lastError }] }` for every
+live session. Rewritten on every state change (throttled to 500 ms), at least
+every 15 s as a heartbeat, and right before acking `run` / `send` / `stop` /
+`archive` so an immediate `ow wait` sees the new state. `shutdown_app` deletes
+it. The CLI treats a missing file, or one older than 180 s (a hidden window's
+timers can be throttled to ~1 min), as "app not running".
+
+`state`: `working` (querying/initializing) · `waiting` (`askUserQuestion`,
+`pendingPlanApproval` or `pendingCodexApproval` set — also a restored stale
+question on an idle session) · `idle` (idle/done) · `failed` (error) · `queued`
+(status queued) · `draft` (setup, prepared, pending transcription/repo). The CLI
+adds `archived` and `closed` (in the indexes, not in the snapshot) and, with the
+app closed, maps saved statuses (`querying` → `interrupted`). `pendingTurns` =
+parked `after_sessions` / restart-resume turns, which go out as soon as the
+session is idle — `ow wait` keeps waiting while there are any.
+
+`messageCount` is the cursor: the session's transcript length. `ow wait` reads
+the session file only once settled, and first waits (≤ 10 s) for the debounced
+autosave to reach that length so the printed reply is the final one.
+`ow transcript --since N` skips the first N raw messages; every transcript
+prints its `cursor` (JSON: `cursor`).
+
+### Commands
+
+- `ow status [ID...] [--limit N]` — read-only, no inbox. Ids resolve (exact,
+  then unique prefix) against the snapshot plus both indexes.
+- `ow wait ID... [--all] [--max-chars N | --full]` — polls the snapshot every
+  0.7 s. Settled = state not in {working, queued} and not idle with
+  `pendingTurns > 0`. Any id settling returns (`--all`: every id). Exit 0
+  settled, 4 timeout (default 100 s, under the Bash tool's 2-minute default),
+  1 app not running / unknown id / the invoking session itself.
+- `ow repo list` — reads the config. `ow repo add PATH [--name]` — kind
+  `repo_add` (durable), payload `repoSpec: { path, name, repoPath,
+  worktreePath }` (the CLI canonicalizes the path and runs git detection on it).
+  The app refuses a subfolder or linked worktree of a repo and a duplicate name,
+  answers `changed: false` for an already registered path, otherwise calls
+  `repos.addRepo` (backend `add_repo`, the same defaults as the UI) and then the
+  repository view's follow-up: `detect_github_url` + the gh account matching the
+  URL owner. `ow repo remove NAME|PATH [--force]` — kind `repo_remove` (not
+  durable); refused while live sessions use the repo unless forced; warns about
+  schedules that target it.
+- `ow run … --add-repo` — `target.register` (a `RepoSpec`: the `--repo` folder,
+  else the cwd's main checkout). Only used when the repo doesn't resolve;
+  `schedule` ignores it (register first with `ow repo add`).
+- `ow send ID PROMPT [--queue]` — kind `send`, payload `targetSessionId`,
+  `prompt`, `queue`. Refused: the invoking session (use `--same-session`),
+  unknown / ambiguous / archived ids, `draft` and `queued` sessions, a context
+  overflow, and `waiting` sessions unless `queue`. Otherwise
+  `queueTurnAfterSessions(…, 'session', …, { systemNotice, sentBy })`: sent now
+  when idle with nothing parked, else parked as a "when this session is idle"
+  turn with a ghost bubble. The transcript message carries `sentBy: { via:
+  'cli', sessionId?, sessionName?, hop }` (persisted as opaque `sentBy`), shown
+  as a "From agent · <name>" badge; the agent gets a descriptive
+  `<system-message>` naming the sender (send-time only, like the schedule
+  notice). **Hop limit:** `hop` = the invoking session's last sent user turn's
+  `hop` + 1 (0 when the user typed it); above 4 the send is refused.
+- `ow stop ID [--self]` — kind `stop` → `sdkSessions.stopQuery`. Nothing running
+  → ok with `stopped: false`. The ack names the session and the prompt that
+  started the stopped turn.
+- `ow archive ID [--force] [--self]` — kind `archive` → `closeSession` (archive
+  when it has messages). Working/waiting refused unless `--force` (stops first).
+- `send`, `stop`, `archive`, `repo remove` check `status.json` first and fail at
+  once (`status: "not_running"`, exit 1) when the app isn't running, without
+  writing a request. Default timeouts: send 60 s, archive / repo add 30 s.
+
+Deliberately not built (needs the user's decision): answering another session's
+question, approving its plan or permission prompt, and marking `ow run`
+launches as agent-started.

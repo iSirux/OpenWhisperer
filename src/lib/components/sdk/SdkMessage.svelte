@@ -106,8 +106,22 @@
 
 <div class="message message-{message.type}">
   {#if message.type === "user"}
-    <div class="user-message">
-      <div class="user-timestamp">{formatTime(message.timestamp)}</div>
+    <div class="user-message" class:agent-sent={!!message.sentBy}>
+      <div class="user-timestamp">
+        {formatTime(message.timestamp)}
+        {#if message.sentBy}
+          <span
+            class="sent-by-badge"
+            title={message.sentBy.sessionId
+              ? `Not typed by you: sent with ow send by agent session ${message.sentBy.sessionId}`
+              : "Not typed by you: sent with ow send from a terminal"}
+          >
+            {message.sentBy.sessionId
+              ? `From agent · ${message.sentBy.sessionName ?? message.sentBy.sessionId.slice(0, 8)}`
+              : 'Sent via ow CLI'}
+          </span>
+        {/if}
+      </div>
       <div class="user-message-body">
         {#if message.images && message.images.length > 0}
           <div class="message-images">
@@ -419,6 +433,23 @@
     color: var(--color-text-muted);
     margin-bottom: 0.375rem;
     font-variant-numeric: tabular-nums;
+  }
+
+  /* A turn another agent sent (`ow send`): neutral tint + badge, so it never reads as the user's own words. */
+  .user-message.agent-sent {
+    background: color-mix(in srgb, var(--color-text-muted) 10%, var(--color-surface));
+    border-left: 2px solid var(--color-text-muted);
+  }
+
+  .sent-by-badge {
+    margin-left: 0.5rem;
+    padding: 1px 6px;
+    border-radius: 4px;
+    font-size: 0.65rem;
+    font-weight: 600;
+    color: var(--color-text-secondary);
+    background: var(--color-surface-elevated);
+    border: 1px solid var(--color-border);
   }
 
   .user-message-body {

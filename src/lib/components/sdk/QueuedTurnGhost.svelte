@@ -109,6 +109,13 @@
     <SendTimingIcon timing={iconTiming} />
     <span class="ghost-chip-label">{label}{countdown ? ` · ${countdown}` : ""}</span>
   </div>
+  {#if message.sentBy}
+    <div class="ghost-sender" title="Not typed by you: sent with `ow send`">
+      {message.sentBy.sessionId
+        ? `From agent · ${message.sentBy.sessionName ?? message.sentBy.sessionId.slice(0, 8)}`
+        : "Sent via ow CLI"}
+    </div>
+  {/if}
 
   <div class="ghost-body">
     {#if images && images.length > 0}
@@ -199,6 +206,13 @@
 
   .ghost-chip-label {
     white-space: nowrap;
+  }
+
+  .ghost-sender {
+    font-size: 0.65rem;
+    font-weight: 600;
+    color: var(--color-text-secondary);
+    margin-bottom: 0.25rem;
   }
 
   .ghost-body {
