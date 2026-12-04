@@ -507,6 +507,14 @@ interface Session {
   pendingParallelNotification?: string; // Queued notification to inject via PreToolUse hook when parallel session detected
   claudeQueue: QueuedPrompt[]; // Pending Claude prompts (FIFO)
   claudeProcessing: boolean; // Claude queue worker active flag
+  // Bumped each time a queue worker starts. handleStop clears claudeProcessing
+  // while the old worker is still awaiting its dying query, so a new worker can
+  // start alongside it; the old one must then exit without touching the queue
+  // or claudeProcessing. Without this, the old worker's "queue empty → idle"
+  // reset cleared the flag under the new worker, and the next prompt spawned a
+  // second CLI process on the same conversation instead of being injected —
+  // e.g. a "Keep going" sent during a /compact ran beside it and broke it.
+  claudeWorkerGen?: number;
   // True between the start and end of handleStop. Ensures handleQuery running
   // concurrently with stop takes the queue path instead of stream-injecting
   // into an iterator that is being torn down (which can silently drop the msg).
@@ -4811,15 +4819,23 @@ function startClaudeQueueWorker(sessionId: string): void {
   }
 
   session.claudeProcessing = true;
+  const gen = (session.claudeWorkerGen ?? 0) + 1;
+  session.claudeWorkerGen = gen;
   send({ type: "debug", id: sessionId, message: "[claude queue] worker started" });
-  void processClaudeQueue(sessionId);
+  void processClaudeQueue(sessionId, gen);
 }
 
-async function processClaudeQueue(sessionId: string): Promise<void> {
+async function processClaudeQueue(sessionId: string, gen: number): Promise<void> {
+  // A newer worker took over (see Session.claudeWorkerGen) — leave its state alone.
+  const superseded = (s: Session) => s.claudeWorkerGen !== gen;
   try {
     while (true) {
       const session = sessions.get(sessionId);
       if (!session || session.provider !== "claude") {
+        return;
+      }
+      if (superseded(session)) {
+        send({ type: "debug", id: sessionId, message: "[claude queue] stale worker exiting" });
         return;
       }
 
@@ -4854,7 +4870,12 @@ async function processClaudeQueue(sessionId: string): Promise<void> {
     }
   } finally {
     const session = sessions.get(sessionId);
-    if (session && session.provider === "claude" && session.claudeQueue.length === 0) {
+    if (
+      session &&
+      session.provider === "claude" &&
+      !superseded(session) &&
+      session.claudeQueue.length === 0
+    ) {
       session.claudeProcessing = false;
     }
   }
