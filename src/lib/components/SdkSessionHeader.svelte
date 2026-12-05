@@ -35,6 +35,9 @@
     sdkSessionId?: string;
     /** True while a query is in flight; disables /compact to avoid overlapping sends */
     isQuerying?: boolean;
+    /** The agent's own turn is over; the session only waits on background agents/commands.
+     *  /compact is allowed then — nothing would overlap with it. */
+    awaitingBackground?: boolean;
     createdAt?: number;
     messages?: Message[];
     isPending?: boolean;
@@ -64,6 +67,7 @@
     sessionId,
     sdkSessionId,
     isQuerying = false,
+    awaitingBackground = false,
     createdAt,
     messages = [],
     isPending = false,
@@ -85,7 +89,7 @@
   }: Props = $props();
 
   let isCompacting = $state(false);
-  const canCompact = $derived(!!sessionId && !!sdkSessionId && !isPending && !isQuerying);
+  const canCompact = $derived(!!sessionId && !!sdkSessionId && !isPending && (!isQuerying || awaitingBackground));
 
   /**
    * Compact history. The send-timing modifiers apply just like Send/record:

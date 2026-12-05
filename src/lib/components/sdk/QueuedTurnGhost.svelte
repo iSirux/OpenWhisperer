@@ -64,6 +64,12 @@
       (r) => r.sessionId === session.id && (r.status === "running" || r.status === "gate"),
     ),
   );
+  // A text turn can be sent into a running turn (stream-injected); a compaction only once
+  // the agent's own turn is over — mid-turn it has to wait. Mirrors continueRateLimited.
+  let compactMidTurn = $derived(
+    turn.action === "compact" &&
+      (session.status === "initializing" || (session.status === "querying" && !session.completionDeferred)),
+  );
   // The clock glyph doubles as the custom-time marker (there is no 'at_time' timing icon).
   let iconTiming: SendTiming = $derived(timing === "at_time" ? "repo_idle" : timing);
   let countdown = $derived.by(() => {
@@ -141,14 +147,16 @@
     <button
       class="ghost-btn primary"
       onclick={handleSendNow}
-      disabled={busy || waitingOnRun || (isValidation && (session.status === "querying" || session.status === "initializing"))}
+      disabled={busy || waitingOnRun || compactMidTurn || (isValidation && (session.status === "querying" || session.status === "initializing"))}
       title={isValidation
         ? waitingOnRun
           ? "Waiting for the current validation run to finish"
           : session.status === "querying" || session.status === "initializing"
             ? "Waiting for the agent to finish its turn"
           : "Start this validation run now"
-        : "Send this turn now"}
+        : compactMidTurn
+          ? "Waiting for the agent to finish its turn"
+          : "Send this turn now"}
     >
       {isValidation ? "Run now" : "Send now"}
     </button>

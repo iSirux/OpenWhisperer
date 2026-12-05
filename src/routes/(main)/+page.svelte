@@ -630,6 +630,7 @@
             sessionId={activeSession.id}
             sdkSessionId={activeSession.sdkSessionId}
             isQuerying={activeSession.status === 'querying' || activeSession.status === 'initializing'}
+            awaitingBackground={activeSession.status === 'querying' && !!activeSession.completionDeferred}
             createdAt={activeSession.createdAt}
             messages={activeSession.messages}
             isPending={false}

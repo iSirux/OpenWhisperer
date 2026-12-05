@@ -4689,7 +4689,14 @@ function createSdkSessionsStore() {
         ? parkedTurnsOf(session).find(t => t.id === turnId)
         : primaryParkedTurn(session);
       if (!rl) return;
-      if (session.status === 'querying' || session.status === 'initializing') return;
+      // The Smart Queue only dispatches into an idle session. A manual "Send now" may also
+      // go into a querying one: a text turn is stream-injected like any send during a run,
+      // and a compaction is fine once the agent's own turn has ended and the session is only
+      // waiting on background agents/commands (completionDeferred) — but not mid-turn.
+      const blocked = (s: SdkSession) =>
+        s.status === 'initializing' ||
+        (s.status === 'querying' && (automatic || (rl.action === 'compact' && !s.completionDeferred)));
+      if (blocked(session)) return;
       /** Drop just this turn from the session's parked queue, leaving the others. */
       const withoutTurn = (s: SdkSession) => parkedTurnsOf(s).filter(t => t.id !== rl.id);
 
@@ -4705,10 +4712,13 @@ function createSdkSessionsStore() {
       // Restoration can await process startup. Cancellation, a manual send, or
       // another continuation may have won in the meantime.
       const restored = get({ subscribe }).find(s => s.id === id);
-      if (!restored || !parkedTurnsOf(restored).some(t => t.id === rl.id) ||
-          restored.status === 'querying' || restored.status === 'initializing') return;
+      if (!restored || !parkedTurnsOf(restored).some(t => t.id === rl.id) || blocked(restored)) return;
       if (automatic && rl.reason === 'rate_limit' &&
           (!get(settings).queue.enabled || (rl.retryAttempts ?? 0) >= MAX_USAGE_LIMIT_RETRIES)) return;
+      // Same as sendPrompt: a new turn supersedes a deferred completion. Background tasks
+      // are kept (they keep running and showing across turns).
+      cancelDeferredFinalize(id);
+      const newTurnReset = { liveSubagentIds: [] as string[], completionDeferred: false };
       const prompt = rl.continuation ? USAGE_LIMIT_CONTINUATION : rl.prompt;
       const images = rl.continuation ? null : rl.images ?? null;
 
@@ -4732,7 +4742,7 @@ function createSdkSessionsStore() {
         // un-flagged stands in, so route through the raw provider action here.
         const provider = rl.provider;
         if (provider === 'openai') {
-          update(sessions => sessions.map(s => s.id === id ? { ...s, status: 'querying' as const, lastActivityAt: Date.now() } : s));
+          update(sessions => sessions.map(s => s.id === id ? { ...s, ...newTurnReset, status: 'querying' as const, lastActivityAt: Date.now() } : s));
           try {
             await invoke('compact_sdk_session', { id });
           } catch (error) {
@@ -4747,7 +4757,7 @@ function createSdkSessionsStore() {
           }
         } else {
           // Claude: '/compact' is a valid slash command sent as a normal turn.
-          update(sessions => sessions.map(s => s.id === id ? { ...s, status: 'querying' as const, lastActivityAt: Date.now(), inFlightPrompt: '/compact', inFlightImages: null } : s));
+          update(sessions => sessions.map(s => s.id === id ? { ...s, ...newTurnReset, status: 'querying' as const, lastActivityAt: Date.now(), inFlightPrompt: '/compact', inFlightImages: null } : s));
           try {
             await invoke('send_sdk_prompt', { id, prompt: '/compact', images: null });
           } catch (error) {
@@ -4769,6 +4779,7 @@ function createSdkSessionsStore() {
           s.id === id
             ? {
                 ...s,
+                ...newTurnReset,
                 status: 'querying' as const,
                 lastActivityAt: Date.now(),
                 parkedTurns: withoutTurn(s),
