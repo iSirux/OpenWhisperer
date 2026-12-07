@@ -131,10 +131,23 @@ export const blockReply: Action<HTMLElement, BlockReplyParams> = (
     if (!frame) frame = requestAnimationFrame(track);
   }
 
+  /**
+   * Whether Ctrl/Cmd was already held when the button went down. A click only
+   * counts as a Ctrl+click if it was — pressing Ctrl mid-drag (e.g. to copy a
+   * selection) must not turn the mouseup into a reply.
+   */
+  let ctrlAtDown = false;
+
+  function handleDown(e: MouseEvent) {
+    if (e.button === 0) ctrlAtDown = e.ctrlKey || e.metaKey;
+  }
+
   /** Ctrl/Cmd+click anywhere the hover would target replies to that block. */
   function handleClick(e: MouseEvent) {
+    const heldBefore = ctrlAtDown;
+    ctrlAtDown = false;
     if (!params.onCtrlClick || params.enabled === false) return;
-    if (!(e.ctrlKey || e.metaKey) || e.shiftKey || e.altKey) return;
+    if (!heldBefore || !(e.ctrlKey || e.metaKey) || e.shiftKey || e.altKey) return;
     const target = e.target instanceof Element ? e.target : null;
     // Links and controls keep their own Ctrl+click.
     if (!target || target.closest('a, button, input, textarea, select, [data-block-reply-ui]')) {
@@ -158,6 +171,7 @@ export const blockReply: Action<HTMLElement, BlockReplyParams> = (
 
   node.addEventListener('mousemove', handleMove, { passive: true });
   node.addEventListener('mouseleave', handleLeave);
+  node.addEventListener('mousedown', handleDown, { capture: true, passive: true });
   node.addEventListener('click', handleClick);
   node.addEventListener('scroll', handleScroll, { capture: true, passive: true });
 
@@ -171,6 +185,7 @@ export const blockReply: Action<HTMLElement, BlockReplyParams> = (
       cancelAnimationFrame(frame);
       node.removeEventListener('mousemove', handleMove);
       node.removeEventListener('mouseleave', handleLeave);
+      node.removeEventListener('mousedown', handleDown, true);
       node.removeEventListener('click', handleClick);
       node.removeEventListener('scroll', handleScroll, true);
       if (current) params.onChange(null);
