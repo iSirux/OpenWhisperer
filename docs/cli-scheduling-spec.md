@@ -379,8 +379,10 @@ prints its `cursor` (JSON: `cursor`).
 - `ow send ID PROMPT [--queue]` — kind `send`, payload `targetSessionId`,
   `prompt`, `queue`. Refused: the invoking session (use `--same-session`),
   unknown / ambiguous / archived ids, `draft` and `queued` sessions, a context
-  overflow, and `waiting` sessions unless `queue`. Otherwise
-  `queueTurnAfterSessions(…, 'session', …, { systemNotice, sentBy })`: sent now
+  overflow, and `waiting` sessions unless `queue`. Without `queue`:
+  `sendPrompt(…, { systemNotice, sentBy })` — sent now, stream-injected into the
+  running turn when the session is working (parked only if the usage window is
+  exhausted). With `queue`: `queueTurnAfterSessions(…, 'session', …)`, sent now
   when idle with nothing parked, else parked as a "when this session is idle"
   turn with a ghost bubble. The transcript message carries `sentBy: { via:
   'cli', sessionId?, sessionName?, hop }` (persisted as opaque `sentBy`), shown

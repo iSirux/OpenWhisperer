@@ -479,13 +479,15 @@ enum Command {
                   timeout it exits 4 and you can simply run it again. Exits 1 if the app is not \
                   running (nothing can progress).")]
     Wait(WaitArgs),
-    /// Send a follow-up message to another session (queued while it works)
+    /// Send a message to another session now (--queue: when it is idle)
     #[command(long_about = "Send a follow-up turn to another live session, named by id or unique \
                   prefix (see `ow status`).\n\n\
-                  Idle or failed: sent now. Working: queued and sent when its current turn ends \
-                  (it shows as a queued bubble the user can cancel). Waiting for the user (a \
-                  question, a plan or a permission prompt): refused, because only the user can \
-                  answer those — pass --queue to send it after that turn ends instead. Queued or \
+                  Sent now by default: an idle or failed session starts a new turn; a working \
+                  session gets it in its current turn, as if the user pressed Send now. With \
+                  --queue it waits until the session's turn ends instead (it shows as a queued \
+                  bubble the user can cancel). Waiting for the user (a question, a plan or a \
+                  permission prompt): refused, because only the user can answer those — pass \
+                  --queue to send it after that turn ends instead. Queued or \
                   draft sessions, archived sessions and the session running this command are \
                   refused (for your own session use `ow run --same-session`).\n\n\
                   The message is marked in the transcript as sent by your session, not typed by \
@@ -498,7 +500,7 @@ enum Command {
         id: String,
         #[command(flatten)]
         prompt: PromptArgs,
-        /// If the session waits for the user, queue the message behind that instead of refusing
+        /// Send when the session is idle instead of now (also queues behind a question / plan / permission instead of refusing)
         #[arg(long)]
         queue: bool,
     },

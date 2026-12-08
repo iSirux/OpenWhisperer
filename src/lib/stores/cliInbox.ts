@@ -159,7 +159,7 @@ interface CliRequest {
   repo?: string;
   /** send / stop / archive: the session to act on (id or unique prefix) */
   targetSessionId?: string;
-  /** send: queue behind a pending question / plan / permission instead of refusing */
+  /** send: wait until the session is idle instead of sending now (also queues behind a pending question / plan / permission instead of refusing) */
   queue?: boolean;
   /** stop / archive: allowed to act on the invoking session itself */
   self?: boolean;
@@ -1138,10 +1138,11 @@ function agentMessageNotice(invoking: SdkSession | undefined): string {
 
 /**
  * `ow send <id>`: a follow-up turn in another session, marked as agent-sent in the
- * transcript. Idle → sent now; working → queued until its turn ends (same rail as
- * "send when this session is idle", visible as a ghost bubble Simon can cancel);
- * blocked on the user (question / plan / permission) → refused unless `--queue`,
- * since only the user can answer those. Never to the invoking session itself.
+ * transcript. Sent now by default — into a working session it joins the running
+ * turn (stream-injected, like "Send now"). `--queue` parks it until the session is
+ * idle instead (the "send when this session is idle" rail, a ghost bubble the user
+ * can cancel). Blocked on the user (question / plan / permission) → refused unless
+ * `--queue`, since only the user can answer those. Never to the invoking session.
  */
 async function handleSend(req: CliRequest): Promise<CliAck> {
   const prompt = requirePrompt(req);
@@ -1182,28 +1183,38 @@ async function handleSend(req: CliRequest): Promise<CliAck> {
   };
   const parkedBefore = parkedTurnsOf(target).length;
   const cursor = target.messages.length;
-  await sdkSessions.queueTurnAfterSessions(target.id, prompt, undefined, 'session', undefined, {
-    systemNotice: agentMessageNotice(invoking),
-    sentBy,
-  });
+  const opts = { systemNotice: agentMessageNotice(invoking), sentBy };
+  // Default: send now — into a working session the message is stream-injected into
+  // its running turn, like the app's "Send now". `--queue` (or a session blocked on
+  // the user) parks it until the session is idle instead.
+  const sendNow = !req.queue && !before.waitingFor;
+  if (sendNow) {
+    await sdkSessions.sendPrompt(target.id, prompt, undefined, opts);
+  } else {
+    await sdkSessions.queueTurnAfterSessions(target.id, prompt, undefined, 'session', undefined, opts);
+  }
   await flushCliStatus();
 
   const after = findSession(target.id) ?? target;
   const queued = parkedTurnsOf(after).length > parkedBefore;
   const ahead = parkedBefore;
-  const why = before.waitingFor
-    ? `it is waiting for the user (${before.waitingFor.kind})`
-    : before.state === 'working'
-      ? 'it is working'
-      : ahead > 0
-        ? `${ahead} queued turn${ahead === 1 ? ' is' : 's are'} ahead of it`
-        : 'its usage window is exhausted';
+  const why = sendNow
+    ? 'its usage window is exhausted'
+    : before.waitingFor
+      ? `it is waiting for the user (${before.waitingFor.kind})`
+      : before.state === 'working'
+        ? 'it is working'
+        : ahead > 0
+          ? `${ahead} queued turn${ahead === 1 ? ' is' : 's are'} ahead of it`
+          : 'its usage window is exhausted';
   return {
     ok: true,
     kind: 'send',
     message: queued
       ? `Queued for session ${describeSession(after)} — ${why}; it is sent when the session is free${ahead > 0 && !why.includes('ahead') ? ` (${ahead} queued turn${ahead === 1 ? '' : 's'} ahead)` : ''}`
-      : `Sent to session ${describeSession(after)}`,
+      : before.state === 'working'
+        ? `Sent to session ${describeSession(after)} — it was working; the message joins its current turn`
+        : `Sent to session ${describeSession(after)}`,
     sessionId: after.id,
     queued,
     cursor,

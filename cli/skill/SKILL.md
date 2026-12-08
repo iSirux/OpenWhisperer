@@ -102,7 +102,7 @@ ow run --repo <path> --add-repo "<prompt>"          # register if needed, then s
 ow status [<id>...]                                 # what sessions are doing right now
 ow wait <id> [<id>...] [--all]                      # block until one (or all) finish, then print the reply
 ow transcript <id> --since <cursor>                 # only the messages after a cursor
-ow send <id> "<message>" [--queue]                  # follow-up turn in another session
+ow send <id> "<message>" [--queue]                  # message another session now (--queue: when idle)
 ow stop <id>                                        # interrupt its running turn
 ow archive <id> [--force]                           # close it into the archive
 ```
@@ -113,7 +113,7 @@ Ids are full ids or a unique prefix (`ow run` prints the new session's id; `ow s
 - **`ow status`** prints one line per session: state, last activity, message count, repo, name, and what it waits for or the start of its last reply. States: `working` · `waiting` (blocked on the user: a question, a plan to approve, a permission prompt) · `idle` (turn finished) · `failed` · `queued` (launched, not started: usage window, schedule, busy worktree) · `draft` · `archived` · `closed`. Cheap; fine to call in a loop. Example: `ow status 2b8a`.
 - **`ow wait`** blocks until the session is idle with nothing queued, waits for the user, fails or is archived, then prints its last reply (cut to 1500 chars; `--full` for all) and a cursor. With several ids it returns when the first one settles; `--all` waits for every one. Example: `ow wait 2b8a 5203 --all`.
 - **`ow transcript --since <cursor>`** prints only what came after that cursor (from `ow wait`, `ow status --json`, or the end of a previous transcript) and the next cursor. `--last N` keeps the last N entries. Example: `ow transcript 2b8a --since 57`.
-- **`ow send`** puts a follow-up turn into another session. Idle → sent now. Working → queued and sent when its turn ends (the user sees it as a queued bubble and can cancel it). Waiting for the user → refused, because only the user answers questions, plans and permission prompts; `--queue` sends it after that turn instead. The transcript marks the message as sent by your session, and the receiving agent is told it came from an agent. Example: `ow send 2b8a "Also add a CI workflow that runs the tests."`.
+- **`ow send`** puts a message into another session, sent now. Idle → starts a new turn. Working → it joins the running turn, like the user pressing Send now. `--queue` instead waits until the session's turn ends (the user sees it as a queued bubble and can cancel it) — use it when the message should not interrupt the current work. Waiting for the user → refused, because only the user answers questions, plans and permission prompts; `--queue` sends it after that turn instead. The transcript marks the message as sent by your session, and the receiving agent is told it came from an agent. Example: `ow send 2b8a "Also add a CI workflow that runs the tests."`.
 - **`ow stop`** interrupts the running turn (the session stays, idle) and names what it stopped; nothing running is reported, not an error. Example: `ow stop 2b8a`.
 - **`ow archive`** closes a session into the app's Archive (the user can reopen it). A working session is refused unless `--force`. Example: `ow archive 2b8a`.
 
