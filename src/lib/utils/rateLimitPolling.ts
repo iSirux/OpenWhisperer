@@ -15,3 +15,15 @@ export function rateLimitFetchDue(
   const since = Math.max(lastFetched ?? 0, lastAttemptAt);
   return now - since > intervalMs;
 }
+
+/**
+ * Whether a usage-fetch error means the account's login is dead (the user has to log in
+ * again). Includes an expired OAuth refresh token, which arrives as a 400 rather than a 401:
+ * `Token refresh failed (400 Bad Request): {"error": "invalid_grant", "error_description":
+ * "Refresh token expired"}`. Missing that kept a logged-out account pickable by auto-select.
+ */
+export function isAuthError(errorText: string): boolean {
+  return /401|unauthorized|token_expired|token is expired|authentication token is expired|invalid_grant|refresh token expired|cannot be renewed/i.test(
+    errorText
+  );
+}

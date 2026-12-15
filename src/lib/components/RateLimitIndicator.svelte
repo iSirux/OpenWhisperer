@@ -1,6 +1,8 @@
 <script lang="ts">
   import { onMount, onDestroy } from 'svelte';
-  import { rateLimits, rateLimitData, rateLimitError, rateLimitAuthExpired, codexRateLimits, codexRateLimitData, codexRateLimitError, codexRateLimitAuthExpired, accountRateLimits, syncAccountRateLimitStores, calculatePace, formatTimeRemaining, registerVisibilityHandler } from '$lib/stores/rateLimits';
+  import { get } from 'svelte/store';
+  import { invoke } from '@tauri-apps/api/core';
+  import { rateLimits, rateLimitData, rateLimitError, rateLimitAuthExpired, codexRateLimits, codexRateLimitData, codexRateLimitError, codexRateLimitAuthExpired, accountRateLimits, rateLimitStoreForAccount, syncAccountRateLimitStores, calculatePace, formatTimeRemaining, registerVisibilityHandler } from '$lib/stores/rateLimits';
   import { settings, type AgentAccount } from '$lib/stores/settings';
   import { openUrl } from '@tauri-apps/plugin-opener';
   import { defaultAccountFor, isDefaultAccountId } from '$lib/utils/accounts';
@@ -9,10 +11,54 @@
   let codex = $derived($codexRateLimitData);
   let claudeError = $derived($rateLimitError);
   let codexError = $derived($codexRateLimitError);
-  // Hide a provider's indicator entirely when its auth token is expired/unauthorized.
-  // It reappears automatically once a fetch succeeds again (token renewed).
+  // An expired login keeps the pill (if it had data this run) in a "re-login" state;
+  // clicking it opens the login. A provider that never had data stays hidden.
   let claudeAuthExpired = $derived($rateLimitAuthExpired);
   let codexAuthExpired = $derived($codexRateLimitAuthExpired);
+
+  // Accounts whose login terminal is open and whose usage we are re-checking.
+  let reloggingIn = $state<Record<string, boolean>>({});
+  const reloginTimers = new Map<string, ReturnType<typeof setInterval>>();
+  const RELOGIN_POLL_MS = 15_000;
+  const RELOGIN_TIMEOUT_MS = 10 * 60_000;
+
+  /**
+   * Open the account's login terminal, then re-fetch its usage until a fetch succeeds
+   * (the new login works) or the timeout passes. The credentials file of an expired
+   * login still exists, so a successful usage fetch is the only real signal.
+   */
+  async function relogin(account: AgentAccount) {
+    if (reloggingIn[account.id]) return;
+    reloggingIn = { ...reloggingIn, [account.id]: true };
+    try {
+      await invoke('login_agent_account', { id: account.id });
+    } catch (e) {
+      console.error(`[RateLimits] Failed to open login for ${account.id}:`, e);
+      reloggingIn = { ...reloggingIn, [account.id]: false };
+      return;
+    }
+    const store = rateLimitStoreForAccount(account.id, account.provider === 'OpenAI' ? 'openai' : 'claude');
+    const startedAt = Date.now();
+    const stop = () => {
+      clearInterval(timer);
+      reloginTimers.delete(account.id);
+      reloggingIn = { ...reloggingIn, [account.id]: false };
+    };
+    const timer = setInterval(async () => {
+      await store.fetch();
+      const s = get(store);
+      if ((s.lastFetched ?? 0) > startedAt || Date.now() - startedAt > RELOGIN_TIMEOUT_MS) stop();
+    }, RELOGIN_POLL_MS);
+    reloginTimers.set(account.id, timer);
+  }
+
+  function tooltipFor(base: string, authExpired: boolean, accountId: string): string {
+    if (!authExpired) return base;
+    const head = reloggingIn[accountId]
+      ? 'Login expired — waiting for the new login…'
+      : 'Login expired — click to log in again';
+    return `${head}\n\n${base}`;
+  }
 
   // Non-default, non-disabled agent accounts (each polls its own per-account window).
   // The machine-login accounts are the provider indicators themselves.
@@ -23,8 +69,8 @@
   let codexDefault = $derived(defaultAccountFor('OpenAI', $settings.accounts));
   // A disabled default account's store stops fetching and drops its data; hide
   // the indicator outright too so it can't flash stale numbers.
-  let claudeHidden = $derived(claudeAuthExpired || !!claudeDefault.disabled);
-  let codexHidden = $derived(codexAuthExpired || !!codexDefault.disabled);
+  let claudeHidden = $derived((claudeAuthExpired && !claude) || !!claudeDefault.disabled);
+  let codexHidden = $derived((codexAuthExpired && !codex) || !!codexDefault.disabled);
 
   // Calculate paces per provider
   let claudePace5h = $derived(claude?.five_hour ? calculatePace(claude.five_hour.utilization, claude.five_hour.resets_at, 5) : null);
@@ -187,19 +233,21 @@
     rateLimits.stopAutoRefresh();
     codexRateLimits.stopAutoRefresh();
     unsubSettings?.();
+    for (const t of reloginTimers.values()) clearInterval(t);
+    reloginTimers.clear();
   });
 </script>
 
-{#snippet providerIndicator(data: typeof claude, p5h: typeof claudePace5h, p7d: typeof claudePace7d, name: 'Claude' | 'Codex', error: string | null, hidden: boolean, account: AgentAccount)}
+{#snippet providerIndicator(data: typeof claude, p5h: typeof claudePace5h, p7d: typeof claudePace7d, name: 'Claude' | 'Codex', error: string | null, hidden: boolean, account: AgentAccount, authExpired: boolean)}
   {#if (data || error) && !hidden}
     <button
       class="indicator indicator-account"
       class:indicator-claude={name === 'Claude'}
       class:indicator-codex={name === 'Codex'}
-      class:indicator-stale={!!error}
+      class:indicator-stale={!!error || authExpired}
       style="--account-color: {account.color};"
-      onclick={() => openUrl(usageUrlFor(name))}
-      title={buildTooltip(data, p5h, p7d, `${account.label} — ${name}`, error)}
+      onclick={() => (authExpired ? relogin(account) : openUrl(usageUrlFor(name)))}
+      title={tooltipFor(buildTooltip(data, p5h, p7d, `${account.label} — ${name}`, error), authExpired, account.id)}
     >
       <div class="row">
         {#if data?.five_hour}
@@ -218,7 +266,9 @@
         {/if}
       </div>
       <div class="row sub">
-        {#if error}
+        {#if authExpired}
+          <span class="stale-label">{reloggingIn[account.id] ? 'waiting…' : 're-login'}</span>
+        {:else if error}
           <span class="stale-label">stale</span>
         {:else if data}
           <span>{formatTimeRemaining((data.five_hour ?? data.seven_day)?.resets_at ?? '')}</span>
@@ -244,10 +294,10 @@
       class="indicator indicator-account"
       class:indicator-claude={!isCodex}
       class:indicator-codex={isCodex}
-      class:indicator-stale={!!state?.error}
+      class:indicator-stale={!!state?.error || authExpired}
       style="--account-color: {account.color};"
-      onclick={() => openUrl(usageUrlFor(isCodex ? 'Codex' : 'Claude'))}
-      title={buildTooltip(data, p5h, p7d, `${account.label} — ${isCodex ? 'Codex' : 'Claude'}`, state?.error ?? null)}
+      onclick={() => (authExpired ? relogin(account) : openUrl(usageUrlFor(isCodex ? 'Codex' : 'Claude')))}
+      title={tooltipFor(buildTooltip(data, p5h, p7d, `${account.label} — ${isCodex ? 'Codex' : 'Claude'}`, state?.error ?? null), authExpired, account.id)}
     >
       <div class="row">
         {#if data.five_hour}
@@ -267,7 +317,7 @@
       </div>
       <div class="row sub">
         {#if authExpired}
-          <span class="stale-label">re-login</span>
+          <span class="stale-label">{reloggingIn[account.id] ? 'waiting…' : 're-login'}</span>
         {:else if state?.error}
           <span class="stale-label">stale</span>
         {:else}
@@ -278,8 +328,8 @@
   {/if}
 {/snippet}
 
-{@render providerIndicator(claude, claudePace5h, claudePace7d, 'Claude', claudeError, claudeHidden, claudeDefault)}
-{@render providerIndicator(codex, codexPace5h, codexPace7d, 'Codex', codexError, codexHidden, codexDefault)}
+{@render providerIndicator(claude, claudePace5h, claudePace7d, 'Claude', claudeError, claudeHidden, claudeDefault, claudeAuthExpired)}
+{@render providerIndicator(codex, codexPace5h, codexPace7d, 'Codex', codexError, codexHidden, codexDefault, codexAuthExpired)}
 {#each configuredAccounts as account (account.id)}
   {@render accountIndicator(account)}
 {/each}

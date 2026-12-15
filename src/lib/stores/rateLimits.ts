@@ -2,7 +2,9 @@ import { writable, derived } from 'svelte/store';
 import { invoke } from '@tauri-apps/api/core';
 import type { AgentAccount } from './settings';
 import { DEFAULT_ACCOUNT_ID, isDefaultAccountId } from '$lib/utils/accounts';
-import { rateLimitFetchDue } from '$lib/utils/rateLimitPolling';
+import { isAuthError, rateLimitFetchDue } from '$lib/utils/rateLimitPolling';
+
+export { isAuthError };
 
 export interface RateLimitWindow {
 	utilization: number; // 0-100
@@ -58,12 +60,6 @@ export interface RateLimitState {
 	authExpired: boolean; // true when the provider's auth token is expired/unauthorized
 }
 
-/** Detect whether an error string indicates the provider's auth token is expired/invalid */
-function isAuthError(errorText: string): boolean {
-	return /401|unauthorized|token_expired|token is expired|authentication token is expired/i.test(
-		errorText
-	);
-}
 
 const DEFAULT_REFRESH_INTERVAL_MS = 3 * 60_000; // 3 minutes
 const CLAUDE_BASE_REFRESH_INTERVAL_MS = 3 * 60_000; // 3 minutes
