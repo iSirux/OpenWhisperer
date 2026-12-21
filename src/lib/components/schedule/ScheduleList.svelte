@@ -79,7 +79,7 @@
     const model =
       provider === 'openai'
         ? $settings.openai_model || DEFAULT_OPENAI_MODEL_ID
-        : $settings.default_model || 'claude-opus-5-5';
+        : $settings.default_model || 'claude-opus-5-6';
     const created = schedules.add({
       label: 'New schedule',
       enabled: false,

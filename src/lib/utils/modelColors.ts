@@ -41,6 +41,7 @@ export function getShortModelName(model: string): string {
     return 'Fable 5';
   }
   if (model.includes('opus')) {
+    if (model.includes('opus-5-6')) return 'Opus 5.6';
     if (model.includes('opus-5-5')) return 'Opus 5.5';
     if (model.includes('opus-5')) return 'Opus 5';
     if (model.includes('opus-4-8')) return 'Opus 4.8';

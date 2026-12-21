@@ -61,9 +61,17 @@ export const BOOTSTRAP_CLAUDE_MODELS: ModelInfo[] = [
     maxEffort: "max",
   },
   {
+    id: "claude-opus-5-6",
+    label: "Opus 5.6",
+    title: "Opus 5.6 - Flagship for long-running agentic coding (1M context, adaptive thinking)",
+    maxContextTokens: 1000000,
+    supportsEffort: true,
+    maxEffort: "max",
+  },
+  {
     id: "claude-opus-5-5",
     label: "Opus 5.5",
-    title: "Opus 5.5 - Flagship for long-running agentic coding (1M context, adaptive thinking)",
+    title: "Opus 5.5 - Previous flagship (1M context, adaptive thinking)",
     maxContextTokens: 1000000,
     supportsEffort: true,
     maxEffort: "max",
