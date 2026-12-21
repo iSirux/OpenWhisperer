@@ -46,6 +46,7 @@ import {
   allowedAccountsForRepo,
   defaultAccountFor,
   defaultAccountIdForRepo,
+  inheritedAccountId,
   isDefaultAccountId,
   sessionAccount,
 } from '$lib/utils/accounts';
@@ -352,7 +353,7 @@ function resolveLaunch(target: CliTarget, repo: RepoConfig, invoking?: SdkSessio
     : autoAccount
       ? undefined
       : invoking && (invoking.provider ?? 'claude') === provider
-        ? invoking.accountId
+        ? inheritedAccountId(invoking.accountId, toSdkProvider(provider))
         : provider === base.provider
           ? base.accountId
           : s.account_auto_select === 'pace'

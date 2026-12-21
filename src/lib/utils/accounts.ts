@@ -97,6 +97,18 @@ export function defaultAccountIdForRepo(
   return first.id;
 }
 
+/**
+ * The account a launch inherits from the session that asked for it. Sessions carry
+ * `undefined` for the machine login, but a launch treats `undefined` as "pick at
+ * launch" (by usage pace), so map it to the explicit `default-*` id instead.
+ */
+export function inheritedAccountId(
+  accountId: string | null | undefined,
+  provider: SdkProvider,
+): string {
+  return accountId || DEFAULT_ACCOUNT_ID[provider];
+}
+
 /** Resolve an account id to its account (machine-login accounts included). */
 export function accountById(
   accounts: AgentAccount[] | null | undefined,
