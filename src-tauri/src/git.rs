@@ -247,9 +247,12 @@ impl GitManager {
         // Use --no-track to prevent the new branch from automatically tracking the
         // start point (e.g., origin/master). Without this, `git push` would push
         // directly to the base branch instead of the feature branch's own remote.
+        // --quiet: otherwise stderr is thousands of "Updating files: N%" progress lines and
+        // the actual error (e.g. a corrupt object failing the checkout) is buried in them.
         let mut args = vec![
             "worktree",
             "add",
+            "--quiet",
             "--no-track",
             "-b",
             branch_name,
@@ -258,7 +261,22 @@ impl GitManager {
         if let Some(sp) = start_point {
             args.push(sp);
         }
-        Self::git(repo_path, &args)?;
+        let branch_ref = format!("refs/heads/{}", branch_name);
+        let branch_existed = Self::git(repo_path, &["rev-parse", "--verify", "--quiet", &branch_ref]).is_ok();
+        if let Err(e) = Self::git(repo_path, &args) {
+            // A failed checkout still leaves the new branch behind (git removes the half-made
+            // worktree but not the branch), so every retry adds another orphan. Roll it back.
+            if !branch_existed {
+                let _ = Self::git(repo_path, &["worktree", "prune"]);
+                if Self::git(repo_path, &["rev-parse", "--verify", "--quiet", &branch_ref]).is_ok() {
+                    if let Err(del) = Self::git(repo_path, &["branch", "-D", branch_name]) {
+                        log::warn!("[git] Could not delete branch {} after failed worktree add: {}", branch_name, del);
+                    }
+                }
+            }
+            log::error!("[git] worktree add for {} failed: {}", branch_name, e);
+            return Err(e.into());
+        }
         Ok(())
     }
 

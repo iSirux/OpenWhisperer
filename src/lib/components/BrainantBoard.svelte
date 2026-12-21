@@ -502,10 +502,17 @@
           provider: config.provider,
           accountId: config.accountId,
           useWorktree: worktree,
+          // Worktree was asked for: never quietly run in the main checkout instead.
+          onWorktreeError: "fail",
           branchNameHint: card.title,
           tag: { boardCard: { board, id: String(card.id), title: card.title, link: card.link } },
           schedule,
-        })).then(() => {});
+        })).then(
+          () => {},
+          (e) => {
+            error = `Couldn't create a worktree for "${card.title}", so it wasn't launched: ${e}`;
+          },
+        );
       }),
       { stagger: true },
     );
