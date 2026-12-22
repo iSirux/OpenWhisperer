@@ -44,6 +44,7 @@
   import { type VoiceCommandType } from '$lib/utils/voiceCommands';
   import { eventMatchesHotkey } from '$lib/utils/hotkeys';
   import { cycleModel, selectRepo } from '$lib/utils/recordingCycles';
+  import { railOrder } from '$lib/utils/repoFolders';
   import { createAndActivateNewSession, createSessionInSameRepo } from '$lib/utils/sessionCreation';
   import { selectDisplaySession } from '$lib/utils/sessionSelection';
   import { transformToDisplaySessions, getSdkSmartStatus } from '$lib/composables/useDisplaySessions.svelte';
@@ -306,12 +307,12 @@
     }
 
     // Ctrl+Shift+1..9 — start a new session with the Nth repository of the repo
-    // rail preselected. Same order as RepositoryRail, which renders the matching
+    // rail preselected (hidden/inactive repos don't count). Same order as RepositoryRail, which renders the matching
     // number badges while Ctrl+Shift is held.
     if ((event.ctrlKey || event.metaKey) && event.shiftKey && !event.altKey) {
       const digitMatch = /^(?:Digit|Numpad)([1-9])$/.exec(event.code);
       if (digitMatch) {
-        const repo = ($repos.list ?? [])[Number(digitMatch[1]) - 1];
+        const repo = railOrder($repos.list ?? [], $repos.folders)[Number(digitMatch[1]) - 1];
         if (repo?.path) {
           event.preventDefault();
           void createAndActivateNewSession(repo.path);

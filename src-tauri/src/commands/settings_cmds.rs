@@ -180,6 +180,7 @@ pub fn reset_config(
         let mut cfg = config.lock();
         let mut fresh = AppConfig::default();
         fresh.repos = std::mem::take(&mut cfg.repos);
+        fresh.repo_folders = std::mem::take(&mut cfg.repo_folders);
         // Accounts are user data too (repo whitelists and sessions point at them).
         fresh.accounts = std::mem::take(&mut cfg.accounts);
         crate::config::ensure_default_accounts(&mut fresh.accounts);
@@ -230,6 +231,7 @@ pub fn add_repo(config: State<ConfigState>, path: String, name: String) -> Resul
         validation_commands: None,
         review_guidelines: None,
         validation_steps: None,
+        folder_id: None,
     });
     log::info!(
         "[add_repo] Repo added to config, total repos: {}",

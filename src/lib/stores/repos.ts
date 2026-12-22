@@ -2,6 +2,7 @@ import { writable, derived } from "svelte/store";
 import { invoke } from "@tauri-apps/api/core";
 import { emit } from "@tauri-apps/api/event";
 import type { LaunchCommand, LaunchProfile } from "$lib/types/launch";
+import { repoKey, type RailState } from "$lib/utils/repoFolders";
 
 // ---- Types ----
 
@@ -64,6 +65,16 @@ export interface RepoConfig {
   review_guidelines?: string;
   /** Per-repo default validation step set (overrides the global default steps). */
   validation_steps?: string[];
+  /** Repository-rail folder this repo sits in (`RepoFolder.id`), if any. */
+  folder_id?: string;
+}
+
+/** A folder in the repository rail; members are the repos whose `folder_id` points at it. */
+export interface RepoFolder {
+  id: string;
+  name: string;
+  color?: string;
+  collapsed: boolean;
 }
 
 /** Helper: treat undefined/missing active field as true for backward compatibility */
@@ -81,12 +92,14 @@ export function findRepoById(repos: RepoConfig[], id: string | undefined): RepoC
 
 export interface ReposState {
   list: RepoConfig[];
+  folders: RepoFolder[];
   activeIndex: number;
   autoMode: boolean;
 }
 
 const defaultState: ReposState = {
   list: [],
+  folders: [],
   activeIndex: 0,
   autoMode: false,
 };
@@ -105,11 +118,13 @@ function createReposStore() {
       try {
         const config = await invoke<{
           repos: RepoConfig[];
+          repo_folders?: RepoFolder[];
           active_repo_index: number;
           auto_repo_mode: boolean;
         }>("get_config");
         set({
           list: config.repos,
+          folders: config.repo_folders ?? [],
           activeIndex: config.active_repo_index,
           autoMode: config.auto_repo_mode,
         });
@@ -190,35 +205,47 @@ function createReposStore() {
       }
     },
 
-    /** Move a repo to a new position in the list, keeping active_repo_index pointing at the same repo */
-    async moveRepo(fromIndex: number, toIndex: number) {
+    /**
+     * Change the rail arrangement (repo order, folder membership, folders) and persist.
+     * `change` runs against the freshly read config; active_repo_index keeps pointing at the same repo.
+     */
+    async updateRail(change: (rail: RailState) => RailState) {
       try {
         const fullConfig = await invoke<Record<string, unknown>>("get_config");
-        const list = fullConfig.repos as RepoConfig[];
-        if (
-          fromIndex === toIndex ||
-          fromIndex < 0 ||
-          toIndex < 0 ||
-          fromIndex >= list.length ||
-          toIndex >= list.length
-        ) {
-          return;
-        }
-        const [moved] = list.splice(fromIndex, 1);
-        list.splice(toIndex, 0, moved);
-        const activeIdx = fullConfig.active_repo_index as number;
-        let newActive = activeIdx;
-        if (activeIdx === fromIndex) newActive = toIndex;
-        else if (fromIndex < activeIdx && toIndex >= activeIdx) newActive = activeIdx - 1;
-        else if (fromIndex > activeIdx && toIndex <= activeIdx) newActive = activeIdx + 1;
+        const before: RailState = {
+          repos: fullConfig.repos as RepoConfig[],
+          folders: (fullConfig.repo_folders as RepoFolder[] | undefined) ?? [],
+        };
+        const after = change(before);
+        if (after === before) return;
+        const oldActive = fullConfig.active_repo_index as number;
+        const activeRepo = before.repos[oldActive];
+        const newActive = activeRepo
+          ? after.repos.findIndex((r) => repoKey(r) === repoKey(activeRepo))
+          : oldActive;
+        fullConfig.repos = after.repos;
+        fullConfig.repo_folders = after.folders;
         fullConfig.active_repo_index = newActive;
         await invoke("save_config", { newConfig: fullConfig });
-        update((s) => ({ ...s, list: [...list], activeIndex: newActive }));
+        update((s) => ({
+          ...s,
+          list: after.repos,
+          folders: after.folders,
+          activeIndex: newActive,
+        }));
         emit("settings-changed");
       } catch (error) {
-        console.error("[repos] Failed to move repo:", error);
+        console.error("[repos] Failed to update the repository rail:", error);
         throw error;
       }
+    },
+
+    /** Rename, recolor or open/close a rail folder. */
+    async updateFolder(id: string, updates: Partial<Omit<RepoFolder, "id">>) {
+      await this.updateRail((rail) => ({
+        ...rail,
+        folders: rail.folders.map((f) => (f.id === id ? { ...f, ...updates } : f)),
+      }));
     },
 
     /** Update a single repo's metadata and persist */

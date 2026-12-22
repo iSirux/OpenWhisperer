@@ -87,6 +87,23 @@ pub struct RepoConfig {
     /// Per-repo default Validation step set (overrides the global default).
     #[serde(default)]
     pub validation_steps: Option<Vec<String>>,
+    /// Repository-rail folder this repo sits in (`RepoFolder::id`), if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder_id: Option<String>,
+}
+
+/// A folder in the repository rail. Membership and order live on the repos
+/// (`RepoConfig::folder_id` + list order).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RepoFolder {
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    /// Hex color of the folder tile (e.g., "#6366f1")
+    #[serde(default)]
+    pub color: Option<String>,
+    #[serde(default)]
+    pub collapsed: bool,
 }
 
 /// A single runnable command/service for a repository (e.g., "npm run dev")

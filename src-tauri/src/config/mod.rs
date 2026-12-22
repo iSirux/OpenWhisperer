@@ -226,6 +226,9 @@ pub struct AppConfig {
     pub sessions_view: SessionsViewConfig,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pane_layout: Option<PaneLayoutConfig>,
+    /// Folders in the repository rail
+    #[serde(default)]
+    pub repo_folders: Vec<RepoFolder>,
     #[serde(default)]
     pub tool_display_mode: ToolDisplayMode,
     #[serde(default, alias = "gemini")]
@@ -439,6 +442,7 @@ impl Default for AppConfig {
             session_response_rows: default_session_response_rows(),
             sessions_view: SessionsViewConfig::default(),
             pane_layout: None,
+            repo_folders: Vec::new(),
             tool_display_mode: ToolDisplayMode::default(),
             llm: LlmConfig::default(),
             local_llm: LocalLlmConfig::default(),

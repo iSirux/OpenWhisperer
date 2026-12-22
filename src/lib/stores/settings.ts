@@ -358,7 +358,7 @@ export interface SessionPersistenceConfig {
 }
 
 // Import and re-export repo types from dedicated repos store
-import type { RepoConfig } from './repos';
+import type { RepoConfig, RepoFolder } from './repos';
 export { type RepoConfig, isRepoActive, activeRepo, isAutoRepoSelected } from './repos';
 
 // Import and re-export MCP types
@@ -713,6 +713,8 @@ export interface AppConfig {
   sidebar_width: number;
   sessions_view: SessionsViewConfig;
   pane_layout?: PaneLayoutConfig;
+  /** Repository-rail folders; owned by the `repos` store. */
+  repo_folders?: RepoFolder[];
   tool_display_mode: ToolDisplayMode;
   llm: LlmConfig;
   /** In-app local LLM (llama.cpp) set up from Settings → LLM */
@@ -1196,6 +1198,7 @@ function createSettingsStore() {
           merged = {
             ...config,
             repos: current.repos,
+            repo_folders: current.repo_folders,
             active_repo_index: current.active_repo_index,
             auto_repo_mode: current.auto_repo_mode,
           };
