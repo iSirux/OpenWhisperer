@@ -30,6 +30,7 @@ import {
 } from './sdkSessions';
 import { cliSessionStatus, flushCliStatus, startCliStatus } from './cliStatus';
 import { settings } from './settings';
+import { describeLiveWork } from '$lib/utils/liveWork';
 import { pile } from './pile';
 import {
   schedules,
@@ -164,7 +165,7 @@ interface CliRequest {
   queue?: boolean;
   /** stop / archive: allowed to act on the invoking session itself */
   self?: boolean;
-  /** archive: stop a running turn first; repo_remove: remove even with live sessions */
+  /** stop: even if subagents / background commands die with it; archive: stop a running turn first; repo_remove: remove even with live sessions */
   force?: boolean;
 }
 
@@ -1226,6 +1227,9 @@ async function handleSend(req: CliRequest): Promise<CliAck> {
 /**
  * `ow stop <id>`: interrupt the session's running turn (same as its Stop button;
  * the session stays, idle). Refuses the invoking session unless `--self`.
+ * Stopping ends the whole agent process, so a session with live subagents or
+ * background commands is refused unless `--force`: agents used to stop a session
+ * only to message it, which `ow send` does without losing that work.
  * Nothing running → ok with `stopped: false`, so a repeat is harmless.
  */
 async function handleStop(req: CliRequest): Promise<CliAck> {
@@ -1244,6 +1248,12 @@ async function handleStop(req: CliRequest): Promise<CliAck> {
       status: before,
     };
   }
+  const liveWork = describeLiveWork(target);
+  if (liveWork && !req.force) {
+    throw new CliError(
+      `Not stopped: session ${describeSession(target)} still has ${liveWork} running, and a stop kills that for good. To tell it something, use \`ow send ${target.id.slice(0, 8)} "…"\` without stopping: it reads the message after its current tool call and its work keeps running. Pass --force (ow 0.7.0 or newer) only if that work should be thrown away.`
+    );
+  }
   const turn = currentTurnPrompt(target);
   await sdkSessions.stopQuery(target.id);
   await flushCliStatus();
@@ -1254,7 +1264,7 @@ async function handleStop(req: CliRequest): Promise<CliAck> {
     kind: 'stop',
     message: `Stopped the running turn of session ${describeSession(after)}${turn ? ` — the turn started with "${turn}"` : ''}${
       before.waitingFor ? ` (it was waiting for the user: ${before.waitingFor.kind})` : ''
-    }${pending > 0 ? `. ${pending} queued turn${pending === 1 ? '' : 's'} will now be sent` : ''}`,
+    }${liveWork ? `. Killed with it: ${liveWork}` : ''}${pending > 0 ? `. ${pending} queued turn${pending === 1 ? '' : 's'} will now be sent` : ''}`,
     sessionId: after.id,
     stopped: true,
     status: cliSessionStatus(after),
@@ -1274,8 +1284,9 @@ async function handleArchive(req: CliRequest): Promise<CliAck> {
   const before = cliSessionStatus(target);
   const running = before.state === 'working' || before.state === 'waiting';
   if (running && !req.force) {
+    const liveWork = describeLiveWork(target);
     throw new CliError(
-      `Session ${describeSession(target)} is ${before.state}. Stop it first (\`ow stop\`), or pass --force to stop and archive it.`
+      `Session ${describeSession(target)} is ${before.state}${liveWork ? ` with ${liveWork} running` : ''}. Let it finish (\`ow wait ${target.id.slice(0, 8)}\`), or pass --force to stop it, which kills whatever it is running, and archive it.`
     );
   }
   const name = describeSession(target);

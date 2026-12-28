@@ -390,9 +390,14 @@ prints its `cursor` (JSON: `cursor`).
   `<system-message>` naming the sender (send-time only, like the schedule
   notice). **Hop limit:** `hop` = the invoking session's last sent user turn's
   `hop` + 1 (0 when the user typed it); above 4 the send is refused.
-- `ow stop ID [--self]` — kind `stop` → `sdkSessions.stopQuery`. Nothing running
-  → ok with `stopped: false`. The ack names the session and the prompt that
-  started the stopped turn.
+- `ow stop ID [--force] [--self]` — kind `stop` → `sdkSessions.stopQuery`.
+  Nothing running → ok with `stopped: false`. The ack names the session and the
+  prompt that started the stopped turn. A stop ends the whole agent process, so
+  since ow 0.7.0 a session with live subagents or background commands
+  (`utils/liveWork.ts`; a dev server alone doesn't count) is refused with a list
+  of them unless `force`. Reason: lead agents ran `ow stop X; ow send X …` just
+  to pass on a message and killed running subagents, while `send` already
+  reaches a working session after its current tool call.
 - `ow archive ID [--force] [--self]` — kind `archive` → `closeSession` (archive
   when it has messages). Working/waiting refused unless `--force` (stops first).
 - `send`, `stop`, `archive`, `repo remove` check `status.json` first and fail at

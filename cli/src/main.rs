@@ -306,7 +306,7 @@ fn main() {
                 },
             )
         }
-        Command::Stop { id, self_ } => {
+        Command::Stop { id, force, self_ } => {
             require_app(&cli, "stop");
             send(
                 &cli,
@@ -314,6 +314,7 @@ fn main() {
                 current_dir(),
                 Payload::Stop {
                     target_session_id: id.trim().to_string(),
+                    force: *force,
                     self_: *self_,
                 },
             )
@@ -483,7 +484,9 @@ enum Command {
     #[command(long_about = "Send a follow-up turn to another live session, named by id or unique \
                   prefix (see `ow status`).\n\n\
                   Sent now by default: an idle or failed session starts a new turn; a working \
-                  session gets it in its current turn, as if the user pressed Send now. With \
+                  session reads it as soon as its current tool call finishes, as if the user \
+                  pressed Send now. Nothing is interrupted and its subagents and background \
+                  commands keep running, so never `ow stop` a session first to message it. With \
                   --queue it waits until the session's turn ends instead (it shows as a queued \
                   bubble the user can cancel). Waiting for the user (a question, a plan or a \
                   permission prompt): refused, because only the user can answer those — pass \
@@ -504,16 +507,23 @@ enum Command {
         #[arg(long)]
         queue: bool,
     },
-    /// Interrupt a session's running turn (the session stays, idle)
+    /// End a session's running turn, killing its subagents and background commands (the session stays, idle)
     #[command(long_about = "Interrupt the running turn of a session, like its Stop button. The \
                   session stays in the app, idle, and can be messaged again. Prints which session \
                   and which turn it stopped; a session with nothing running is reported, not an \
                   error. Turns queued for when it is idle are sent right after.\n\n\
+                  A stop ends the agent's whole process: its subagents and background commands \
+                  die with it and can't be resumed. A session that has any running is refused, \
+                  with a list of them, unless --force. To tell a working session something, just \
+                  use `ow send`; it needs no stop.\n\n\
                   Refuses the session running this command unless --self is passed.")]
     Stop {
         /// Session id or a unique prefix of it
         #[arg(value_name = "ID")]
         id: String,
+        /// Stop even if running subagents or background commands are lost
+        #[arg(long)]
+        force: bool,
         /// Allow stopping the session running this command
         #[arg(long = "self")]
         self_: bool,
@@ -1001,6 +1011,7 @@ enum Payload {
     #[serde(rename_all = "camelCase")]
     Stop {
         target_session_id: String,
+        force: bool,
         #[serde(rename = "self")]
         self_: bool,
     },
