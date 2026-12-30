@@ -480,17 +480,17 @@ enum Command {
                   timeout it exits 4 and you can simply run it again. Exits 1 if the app is not \
                   running (nothing can progress).")]
     Wait(WaitArgs),
-    /// Send a message to another session now (--queue: when it is idle)
+    /// Send a message to another session, right now (also while it is working)
     #[command(long_about = "Send a follow-up turn to another live session, named by id or unique \
                   prefix (see `ow status`).\n\n\
                   Sent now by default: an idle or failed session starts a new turn; a working \
                   session reads it as soon as its current tool call finishes, as if the user \
                   pressed Send now. Nothing is interrupted and its subagents and background \
-                  commands keep running, so never `ow stop` a session first to message it. With \
-                  --queue it waits until the session's turn ends instead (it shows as a queued \
-                  bubble the user can cancel). Waiting for the user (a question, a plan or a \
-                  permission prompt): refused, because only the user can answer those — pass \
-                  --queue to send it after that turn ends instead. Queued or \
+                  commands keep running, so never `ow stop` a session first to message it. Don't \
+                  hold a message back because the session is busy: if its current work should \
+                  be finished first, say so in the message. Waiting for the user (a question, a \
+                  plan or a permission prompt): refused, because only the user can answer those \
+                  — tell the user, and send once it is answered. Queued or \
                   draft sessions, archived sessions and the session running this command are \
                   refused (for your own session use `ow run --same-session`).\n\n\
                   The message is marked in the transcript as sent by your session, not typed by \
@@ -503,7 +503,7 @@ enum Command {
         id: String,
         #[command(flatten)]
         prompt: PromptArgs,
-        /// Send when the session is idle instead of now (also queues behind a question / plan / permission instead of refusing)
+        /// Rarely right: hold the message until the session's turn ends. Only when the user explicitly asks for a queued message
         #[arg(long)]
         queue: bool,
     },

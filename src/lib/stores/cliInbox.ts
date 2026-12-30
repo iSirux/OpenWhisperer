@@ -1174,7 +1174,7 @@ async function handleSend(req: CliRequest): Promise<CliAck> {
   }
   if (before.waitingFor && !req.queue) {
     throw new CliError(
-      `Session ${describeSession(target)} is waiting for the user (${before.waitingFor.kind}: "${before.waitingFor.summary}"). Only the user can answer that in the app. Pass --queue to send your message after that turn ends.`
+      `Session ${describeSession(target)} is waiting for the user (${before.waitingFor.kind}: "${before.waitingFor.summary}"). Only the user can answer that in the app. Tell the user, and send your message once it is answered.`
     );
   }
 
