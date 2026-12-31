@@ -1,8 +1,8 @@
 <script lang="ts">
   import { onMount, onDestroy, untrack } from 'svelte';
-  import { invoke } from '@tauri-apps/api/core';
   import { sdkSessions, activeSdkSessionId, previousActiveSessionId } from '$lib/stores/sdkSessions';
   import { settings } from '$lib/stores/settings';
+  import { changedFileCounts, changedFiles, worktreeKey } from '$lib/stores/changedFiles';
   import type { DisplaySession } from '$lib/types/session';
   import { isActivelyWorking } from '$lib/utils/sessionStatus';
   import { formatHotkeyForDisplay } from '$lib/utils/hotkeys';
@@ -100,8 +100,6 @@
   // Git changed-file count per worktree checkout dir, shown as a badge on the
   // worktree subheaders (same badge as the repository rail, but per-worktree
   // instead of summed). Main checkouts resolve to the repo path.
-  let changedCounts = $state<Record<string, number>>({});
-
   const worktreePaths = $derived.by(() => {
     if (!sessionGroups) return [] as string[];
     const paths = new Set<string>();
@@ -114,37 +112,13 @@
     return [...paths];
   });
 
-  async function refreshChangedCounts(paths: string[]) {
-    await Promise.all(
-      paths.map(async (path) => {
-        try {
-          changedCounts[path] = await invoke<number>('get_git_changed_count', {
-            repoPath: path,
-          });
-        } catch {
-          changedCounts[path] = 0;
-        }
-      })
-    );
-  }
-
-  // Refetch when the set of visible worktree paths changes (session streaming
-  // rebuilds the groups constantly, so key on the joined paths, not identity),
-  // then poll so the badges stay live.
-  let lastWorktreePathsKey = '';
+  // Session streaming rebuilds the groups constantly; only the set of paths matters.
+  const worktreePathsKey = $derived(worktreePaths.join('\n'));
   $effect(() => {
-    const key = worktreePaths.join('\n');
-    if (key === lastWorktreePathsKey) return;
-    lastWorktreePathsKey = key;
-    void refreshChangedCounts(untrack(() => worktreePaths));
+    void worktreePathsKey;
+    changedFiles.setListed(untrack(() => worktreePaths));
   });
-
-  onMount(() => {
-    const timer = setInterval(() => {
-      if (worktreePaths.length > 0) void refreshChangedCounts(worktreePaths);
-    }, 15000);
-    return () => clearInterval(timer);
-  });
+  onDestroy(() => changedFiles.setListed([]));
 
   // Index of the first unpinned session, used to draw a divider between the
   // pinned group (which floats to the top) and the rest. Only meaningful when
@@ -494,7 +468,7 @@
               {#if hasHeader}
                 {@const wtActiveCount = worktree.sessions.filter((s) => isActivelyWorking(s.status)).length}
                 {@const wtUnreadCount = worktree.sessions.filter((s) => s.unread).length}
-                {@const wtChangedCount = changedCounts[worktree.path || group.repo?.path || ''] ?? 0}
+                {@const wtChangedCount = $changedFileCounts[worktreeKey(worktree.path || group.repo?.path || '')] ?? 0}
                 <button
                   class="worktree-header"
                   title={worktree.path || group.repo?.path}

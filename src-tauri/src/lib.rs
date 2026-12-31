@@ -529,7 +529,7 @@ pub fn run() {
             // --- Git & worktrees ---
             git_cmds::list_git_worktrees,
             git_cmds::get_git_changed_count,
-            git_cmds::get_git_changed_count_all_worktrees,
+            git_cmds::list_worktree_paths,
             git_cmds::create_git_worktree_with_setup,
             git_cmds::create_git_worktree_only,
             git_cmds::run_worktree_post_setup,

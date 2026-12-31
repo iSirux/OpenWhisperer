@@ -1,74 +1,7 @@
-use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
-use std::path::Path;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, LazyLock};
-use std::time::{Duration, Instant};
+use std::path::{Path, PathBuf};
 
-use crate::proc::{run_command_async, run_git, run_shell};
-
-/// How long a changed-file count is reused (see `count_changed_files_cached`).
-const CHANGED_COUNT_TTL: Duration = Duration::from_secs(5);
-/// Concurrent `git status` runs when summing a repo's worktrees.
-const MAX_PARALLEL_STATUS: usize = 4;
-
-static CHANGED_COUNTS: LazyLock<CountCache> = LazyLock::new(|| CountCache::new(CHANGED_COUNT_TTL));
-
-/// Short-lived per-path cache with single-flight: concurrent callers for the
-/// same path wait for one computation instead of each spawning git.
-struct CountCache {
-    ttl: Duration,
-    slots: Mutex<HashMap<String, Arc<Mutex<Option<(Instant, usize)>>>>>,
-}
-
-impl CountCache {
-    fn new(ttl: Duration) -> Self {
-        Self {
-            ttl,
-            slots: Mutex::new(HashMap::new()),
-        }
-    }
-
-    /// Worktree paths arrive both as git prints them (`F:/Repos/x`) and as the
-    /// frontend stores them (`F:\Repos\x`); key them the same.
-    fn key(path: &str) -> String {
-        let key = path.replace('\\', "/").trim_end_matches('/').to_string();
-        if cfg!(windows) {
-            key.to_lowercase()
-        } else {
-            key
-        }
-    }
-
-    fn get_or_compute(
-        &self,
-        path: &str,
-        compute: impl FnOnce() -> Result<usize, String>,
-    ) -> Result<usize, String> {
-        let slot = {
-            let mut slots = self.slots.lock();
-            if slots.len() > 512 {
-                // Drop long-idle paths (removed worktrees) so the map stays bounded.
-                slots.retain(|_, s| {
-                    s.try_lock()
-                        .is_none_or(|v| v.is_some_and(|(at, _)| at.elapsed() < self.ttl * 12))
-                });
-            }
-            slots.entry(Self::key(path)).or_default().clone()
-        };
-        let mut cached = slot.lock();
-        if let Some((at, count)) = *cached {
-            if at.elapsed() < self.ttl {
-                return Ok(count);
-            }
-        }
-        // Errors aren't cached: the next poll retries.
-        let count = compute()?;
-        *cached = Some((Instant::now(), count));
-        Ok(count)
-    }
-}
+use crate::proc::{run_command_async, run_git, run_git_background, run_shell};
 
 /// Errors from git operations. Kept internal; converted to `String` at the
 /// command boundary (all public `GitManager` methods return `Result<_, String>`
@@ -153,44 +86,62 @@ impl GitManager {
         // Each porcelain line is one changed path (renames included), so a line
         // count is sufficient — no need to parse paths.
         let status = Self::git(repo_path, &["status", "--porcelain"])?;
-        Ok(status.lines().filter(|l| !l.trim().is_empty()).count())
+        Ok(count_status_lines(&status))
     }
 
-    /// [`count_changed_files`] for the badge polls, reusing a count taken in the
-    /// last [`CHANGED_COUNT_TTL`]. The repository rail (per repo, all worktrees)
-    /// and the session list (per worktree) both poll every 15 s and overlap on the
-    /// same paths; with a dozen sessions that was a `git status` per path per
-    /// poller. Pre-merge checks use the uncached count.
-    pub fn count_changed_files_cached(repo_path: &str) -> Result<usize, String> {
-        CHANGED_COUNTS.get_or_compute(repo_path, || Self::count_changed_files(repo_path))
+    /// [`count_changed_files`] for the badges: runs git as gently as possible (see
+    /// [`run_git_background`]). Which worktrees are asked for, and when, is up to
+    /// `stores/changedFiles.ts`. Pre-merge checks, where the user waits, use the
+    /// ordinary one.
+    pub fn count_changed_files_background(repo_path: &str) -> Result<usize, String> {
+        run_git_background(repo_path, &["status", "--porcelain"]).map(|s| count_status_lines(&s))
     }
 
-    /// Sum [`count_changed_files_cached`] across the main worktree and every
-    /// linked worktree of `repo_path`, counting up to [`MAX_PARALLEL_STATUS`]
-    /// worktrees at once. Each worktree has its own working tree, so their
-    /// changes are disjoint and simply added. A worktree whose count can't be
-    /// read (e.g. removed on disk) contributes 0 rather than failing the whole
-    /// total.
-    pub fn count_changed_files_all_worktrees(repo_path: &str) -> Result<usize, String> {
-        let worktrees = match Self::list_worktrees(repo_path) {
-            Ok(w) if !w.is_empty() => w.into_iter().map(|w| w.path).collect::<Vec<_>>(),
-            // Fall back to just the given path if worktree listing is unavailable.
-            _ => vec![repo_path.to_string()],
+    /// Paths of the main and every linked worktree of `repo_path` that exist on
+    /// disk, read from git's own files instead of starting a `git worktree list`:
+    /// the badge driver asks this for every repository, over and over. Falls back
+    /// to just `repo_path` when it isn't a checkout root.
+    pub fn worktree_paths(repo_path: &str) -> Vec<String> {
+        let root = Path::new(repo_path);
+        let dot_git = root.join(".git");
+        let (main, common) = if dot_git.is_dir() {
+            (Some(root.to_path_buf()), dot_git)
+        } else {
+            // `.git` is a file in a linked worktree (and in a submodule, which has
+            // no `commondir`).
+            let common = std::fs::read_to_string(&dot_git).ok().and_then(|text| {
+                let git_dir = resolve_path(root, text.trim().strip_prefix("gitdir:")?.trim());
+                let common = std::fs::read_to_string(git_dir.join("commondir")).ok()?;
+                Some(resolve_path(&git_dir, common.trim()))
+            });
+            let Some(common) = common else {
+                return vec![repo_path.to_string()];
+            };
+            let main = common
+                .file_name()
+                .is_some_and(|name| name == ".git")
+                .then(|| common.parent().map(Path::to_path_buf))
+                .flatten();
+            (main, common)
         };
 
-        let next = AtomicUsize::new(0);
-        let total = AtomicUsize::new(0);
-        std::thread::scope(|scope| {
-            for _ in 0..worktrees.len().min(MAX_PARALLEL_STATUS) {
-                scope.spawn(|| {
-                    while let Some(path) = worktrees.get(next.fetch_add(1, Ordering::Relaxed)) {
-                        let n = Self::count_changed_files_cached(path).unwrap_or(0);
-                        total.fetch_add(n, Ordering::Relaxed);
-                    }
-                });
+        let mut paths: Vec<PathBuf> = main.into_iter().collect();
+        if let Ok(entries) = std::fs::read_dir(common.join("worktrees")) {
+            for entry in entries.flatten() {
+                // `gitdir` holds the path of the worktree's `.git` file.
+                let Ok(text) = std::fs::read_to_string(entry.path().join("gitdir")) else {
+                    continue;
+                };
+                let git_file = resolve_path(&entry.path(), text.trim());
+                if git_file.is_file() {
+                    paths.extend(git_file.parent().map(Path::to_path_buf));
+                }
             }
-        });
-        Ok(total.into_inner())
+        }
+        paths
+            .into_iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect()
     }
 
     /// Count commits on `branch` that are not on the remote. Falls back to
@@ -826,6 +777,26 @@ fn clear_readonly_recursive(path: &Path) {
     }
 }
 
+fn count_status_lines(porcelain: &str) -> usize {
+    porcelain.lines().filter(|l| !l.trim().is_empty()).count()
+}
+
+/// `path` relative to `base` (absolute paths stay as they are), with `.` and `..`
+/// folded away: git's files hold either form, and the result is compared as text.
+fn resolve_path(base: &Path, path: &str) -> PathBuf {
+    let mut out = PathBuf::new();
+    for part in base.join(path).components() {
+        match part {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
 /// Forcefully remove a directory tree, working around the two Windows failure
 /// modes `std::fs::remove_dir_all` (and `git worktree remove`) hit: read-only
 /// files, and transient locks from antivirus / the search indexer. Clears
@@ -861,45 +832,38 @@ mod tests {
     use super::*;
 
     #[test]
-    fn count_cache_reuses_fresh_values_and_retries_errors() {
-        let cache = CountCache::new(Duration::from_secs(60));
-        let calls = AtomicUsize::new(0);
-        let count = |n: usize| {
-            calls.fetch_add(1, Ordering::SeqCst);
-            Ok(n)
+    fn worktree_paths_matches_git_worktree_list() {
+        let base = std::env::temp_dir().join(format!("ow-worktrees-{}", uuid::Uuid::new_v4()));
+        let repo = base.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let repo_s = repo.to_string_lossy().into_owned();
+        let git = |args: &[&str]| run_git(&repo_s, args).unwrap();
+        git(&["init", "-q"]);
+        git(&["config", "user.name", "t"]);
+        git(&["config", "user.email", "t@example.com"]);
+        git(&["commit", "-q", "--allow-empty", "--no-gpg-sign", "-m", "x"]);
+        git(&["worktree", "add", "-q", "-b", "a", "../wt a"]);
+        git(&["worktree", "add", "-q", "-b", "gone", "../gone"]);
+        std::fs::remove_dir_all(base.join("gone")).unwrap();
+
+        let keys = |paths: Vec<String>| {
+            let mut keys: Vec<_> = paths.iter().map(|p| p.replace('\\', "/")).collect();
+            keys.sort();
+            keys
         };
-        assert_eq!(cache.get_or_compute(r"C:\Repo\wt", || count(3)), Ok(3));
-        // Same path in git's spelling hits the cache.
-        assert_eq!(cache.get_or_compute("C:/Repo/wt/", || count(9)), Ok(3));
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let linked = base.join("wt a").to_string_lossy().into_owned();
+        let expected = keys(vec![repo_s.clone(), linked.clone()]);
+        assert_eq!(keys(GitManager::worktree_paths(&repo_s)), expected);
+        // Asked from inside a linked worktree, the answer is the same.
+        assert_eq!(keys(GitManager::worktree_paths(&linked)), expected);
+        // Not a repository: just the folder itself.
+        let plain = base.to_string_lossy().into_owned();
+        assert_eq!(GitManager::worktree_paths(&plain), vec![plain.clone()]);
 
-        assert!(cache.get_or_compute("/other", || Err("boom".into())).is_err());
-        assert_eq!(cache.get_or_compute("/other", || count(5)), Ok(5));
-    }
-
-    #[test]
-    fn count_cache_expires() {
-        let cache = CountCache::new(Duration::ZERO);
-        assert_eq!(cache.get_or_compute("/r", || Ok(1)), Ok(1));
-        assert_eq!(cache.get_or_compute("/r", || Ok(2)), Ok(2));
-    }
-
-    #[test]
-    fn count_cache_is_single_flight() {
-        let cache = CountCache::new(Duration::from_secs(60));
-        let calls = AtomicUsize::new(0);
-        std::thread::scope(|s| {
-            for _ in 0..8 {
-                s.spawn(|| {
-                    let n = cache.get_or_compute("/r", || {
-                        calls.fetch_add(1, Ordering::SeqCst);
-                        std::thread::sleep(Duration::from_millis(50));
-                        Ok(7)
-                    });
-                    assert_eq!(n, Ok(7));
-                });
-            }
-        });
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        // The gentle status sees the same changes as the ordinary one.
+        std::fs::write(repo.join("new.txt"), "x").unwrap();
+        assert_eq!(GitManager::count_changed_files_background(&repo_s), Ok(1));
+        assert_eq!(GitManager::count_changed_files(&repo_s), Ok(1));
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

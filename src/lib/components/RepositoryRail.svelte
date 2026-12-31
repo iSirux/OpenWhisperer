@@ -4,13 +4,13 @@
 </script>
 
 <script lang="ts">
-  import { invoke } from '@tauri-apps/api/core';
-  import { onDestroy } from 'svelte';
+  import { onDestroy, onMount } from 'svelte';
   import RepoIcon from '$lib/components/RepoIcon.svelte';
   import { navigation } from '$lib/stores/navigation';
   import RepoRailMenu from '$lib/components/RepoRailMenu.svelte';
   import { repos, type RepoConfig, type RepoFolder } from '$lib/stores/repos';
   import { settings } from '$lib/stores/settings';
+  import { changedFiles, repoChangedCounts } from '$lib/stores/changedFiles';
   import { modifierCombo } from '$lib/stores/ctrlHint';
   import { createAndActivateNewSession } from '$lib/utils/sessionCreation';
   import { getRepoColor } from '$lib/utils/repoIcons';
@@ -38,36 +38,18 @@
   );
   const isCurrent = (repo: RepoConfig) => currentRepoId === repo.id && !showAddMode;
 
-  // Number of changed files per repo path (summed across all its worktrees),
-  // shown as a badge on the repo icon.
-  let changedCounts = $state<Record<string, number>>({});
-
-  async function refreshChangedCounts() {
-    // Hidden repos are only polled while their section is open.
-    const visible = $repos.list.filter((r) => showHidden || r.active !== false);
-    const paths = visible.map((r) => r.path).filter((p): p is string => !!p);
-    await Promise.all(
-      paths.map(async (path) => {
-        try {
-          const count = await invoke<number>('get_git_changed_count_all_worktrees', {
-            repoPath: path,
-          });
-          changedCounts[path] = count;
-        } catch {
-          changedCounts[path] = 0;
-        }
-      })
-    );
-  }
-
-  // Refresh on mount / repo-list change, then poll so the badge stays live.
+  // Changed files per repo (summed across its worktrees), shown as a badge on the icon.
+  // Hidden repos are only checked while their section is open.
+  onMount(() => changedFiles.start());
   $effect(() => {
-    // Reads the repo list and showHidden, so it re-runs when either changes.
-    refreshChangedCounts();
+    changedFiles.setRepos(
+      $repos.list.filter((r) => showHidden || r.active !== false).map((r) => r.path)
+    );
   });
-
-  const pollTimer = setInterval(refreshChangedCounts, 15000);
-  onDestroy(() => clearInterval(pollTimer));
+  const openedRepoPath = $derived($repos.list.find((r) => r.id && r.id === currentRepoId)?.path);
+  $effect(() => {
+    if (openedRepoPath) changedFiles.refreshRepo(openedRepoPath);
+  });
 
   function openRepo(repoId: string | null) {
     navigation.showRepository(repoId);
@@ -96,7 +78,7 @@
   }
 
   function folderChangedCount(members: RepoConfig[]): number {
-    return members.reduce((sum, r) => sum + (changedCounts[r.path] ?? 0), 0);
+    return members.reduce((sum, r) => sum + ($repoChangedCounts[r.path] ?? 0), 0);
   }
 
   /** Ctrl+Shift+number hint on a collapsed folder: the numbers of the repos inside. */
@@ -339,7 +321,7 @@
     {/if}
     <span class="icon-wrap">
       <RepoIcon {repo} size="lg" />
-      {@render changeBadge(changedCounts[repo.path] ?? 0)}
+      {@render changeBadge($repoChangedCounts[repo.path] ?? 0)}
     </span>
   </button>
 {/snippet}

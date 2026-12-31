@@ -5,6 +5,7 @@ use crate::git::{
     WorktreeSetupStepResult,
 };
 use parking_lot::Mutex;
+use std::collections::HashMap;
 use tauri::{AppHandle, State};
 
 type ConfigState = Mutex<AppConfig>;
@@ -17,21 +18,31 @@ pub fn list_git_worktrees(repo_path: String) -> Result<Vec<WorktreeInfo>, String
 
 /// Count uncommitted changed files in a repo/worktree (working-tree changes,
 /// like VS Code). Returns 0 when the path is not a git repo or has no changes.
-/// Badge poll: a count taken in the last few seconds is reused.
+/// Runs at low priority (badges).
 #[tauri::command]
 pub async fn get_git_changed_count(repo_path: String) -> Result<usize, String> {
-    tokio::task::spawn_blocking(move || GitManager::count_changed_files_cached(&repo_path))
+    tokio::task::spawn_blocking(move || GitManager::count_changed_files_background(&repo_path))
         .await
         .map_err(|e| format!("Task join error: {}", e))?
 }
 
-/// Count uncommitted changed files summed across a repo's main worktree and all
-/// its linked worktrees. Returns 0 when the path is not a git repo.
+/// Existing worktree paths (main first) per repository path, read from git's files
+/// without starting a process. For the changed-file badges.
 #[tauri::command]
-pub async fn get_git_changed_count_all_worktrees(repo_path: String) -> Result<usize, String> {
-    tokio::task::spawn_blocking(move || GitManager::count_changed_files_all_worktrees(&repo_path))
-        .await
-        .map_err(|e| format!("Task join error: {}", e))?
+pub async fn list_worktree_paths(
+    repo_paths: Vec<String>,
+) -> Result<HashMap<String, Vec<String>>, String> {
+    tokio::task::spawn_blocking(move || {
+        repo_paths
+            .into_iter()
+            .map(|repo| {
+                let worktrees = GitManager::worktree_paths(&repo);
+                (repo, worktrees)
+            })
+            .collect()
+    })
+    .await
+    .map_err(|e| format!("Task join error: {}", e))
 }
 
 /// Uncommitted changes + unpushed commits for a repo/worktree. Used to warn
