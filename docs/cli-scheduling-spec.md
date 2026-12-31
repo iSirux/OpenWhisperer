@@ -335,7 +335,7 @@ null, messageCount, lastActivityAt, cwd, repoId, model, provider, pendingTurns,
 queuedTurns, backgroundTasks, queueReason, lastText, lastError }] }` for every
 live session. Rewritten on every state change (throttled to 500 ms), at least
 every 15 s as a heartbeat, and right before acking `run` / `send` / `stop` /
-`archive` so an immediate `ow wait` sees the new state. `shutdown_app` deletes
+`archive` / `reopen` so an immediate `ow wait` sees the new state. `shutdown_app` deletes
 it. The CLI treats a missing file, or one older than 180 s (a hidden window's
 timers can be throttled to ~1 min), as "app not running".
 
@@ -400,9 +400,23 @@ prints its `cursor` (JSON: `cursor`).
   reaches a working session after its current tool call.
 - `ow archive ID [--force] [--self]` — kind `archive` → `closeSession` (archive
   when it has messages). Working/waiting refused unless `--force` (stops first).
-- `send`, `stop`, `archive`, `repo remove` check `status.json` first and fail at
+- `ow reopen ID...` (ow 0.8.0) — kind `reopen`, payload `targetSessionIds` →
+  `archive.unarchiveEntry(id, { background: true })` per id: the Archive view's
+  restore without touching the active session or the view, and off the
+  recently-closed stack (Ctrl+Shift+T). Reason: an agent archived sessions the
+  user wanted kept and couldn't undo it. Ids resolve (exact, then unique prefix)
+  against live + archived sessions; sequence executions are skipped. It must
+  start nothing, so turns still parked when the session was archived are dropped
+  (the Smart Queue would send them within seconds) and a never-launched queued
+  session comes back as a draft (`utils/reopenSession.ts`). Refused when the live
+  list is at `session_persistence.max_sessions`: the save that follows would
+  archive the least recently active session. Ack: `results: [{ ok, query, outcome:
+  reopened | already_live | not_found | ambiguous | failed, message, sessionId?,
+  droppedTurns?, status? }]`; `ok` is false (exit 1) if any id failed, the others
+  are still reopened, and `error` then holds the failures.
+- `send`, `stop`, `archive`, `reopen`, `repo remove` check `status.json` first and fail at
   once (`status: "not_running"`, exit 1) when the app isn't running, without
-  writing a request. Default timeouts: send 60 s, archive / repo add 30 s.
+  writing a request. Default timeouts: send / reopen 60 s, archive / repo add 30 s.
 
 Deliberately not built (needs the user's decision): answering another session's
 question, approving its plan or permission prompt, and marking `ow run`

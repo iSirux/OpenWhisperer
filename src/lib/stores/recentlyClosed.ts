@@ -29,6 +29,13 @@ export function pushRecentlyClosed(id: string, sessionType: 'sdk'): void {
   });
 }
 
+/** Forget a session that was reopened some other way, so Ctrl+Shift+T doesn't try it again. */
+export function removeRecentlyClosed(id: string): void {
+  recentlyClosedSessions.update((stack) =>
+    stack.some((e) => e.id === id) ? stack.filter((e) => e.id !== id) : stack
+  );
+}
+
 /** Pop the most-recently closed entry, or null if the stack is empty. */
 export function popRecentlyClosed(): RecentlyClosedEntry | null {
   const stack = get(recentlyClosedSessions);

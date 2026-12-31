@@ -3,7 +3,8 @@
  * inside its session, or by the user in a terminal): create a schedule, launch a
  * session now, list/update/cancel schedules, add a Pile item, add/remove a quick
  * action or prompt chip, report the accounts with live usage, register/remove a
- * repository, send a message to / stop / archive another session, ping.
+ * repository, send a message to / stop / archive another session, reopen archived
+ * ones, ping.
  * (`ow sessions` / `ow transcript` / `ow status` / `ow wait` / `ow repo list` and
  * the quick-action/chip `list` read the app's files — and `status.json`, kept by
  * `cliStatus.ts` — directly and never get here.)
@@ -28,9 +29,11 @@ import {
   type MessageSender,
   type SdkSession,
 } from './sdkSessions';
-import { cliSessionStatus, flushCliStatus, startCliStatus } from './cliStatus';
+import { cliSessionStatus, flushCliStatus, startCliStatus, type CliSessionStatus } from './cliStatus';
 import { settings } from './settings';
 import { describeLiveWork } from '$lib/utils/liveWork';
+import { matchReopenTarget } from '$lib/utils/reopenSession';
+import { archive } from './archive';
 import { pile } from './pile';
 import {
   schedules,
@@ -139,7 +142,8 @@ interface CliRequest {
     | 'repo_remove'
     | 'send'
     | 'stop'
-    | 'archive';
+    | 'archive'
+    | 'reopen';
   cwd: string;
   sessionId: string | null;
   prompt?: string;
@@ -161,6 +165,8 @@ interface CliRequest {
   repo?: string;
   /** send / stop / archive: the session to act on (id or unique prefix) */
   targetSessionId?: string;
+  /** reopen: the archived sessions to bring back (ids or unique prefixes) */
+  targetSessionIds?: string[];
   /** send: wait until the session is idle instead of sending now (also queues behind a pending question / plan / permission instead of refusing) */
   queue?: boolean;
   /** stop / archive: allowed to act on the invoking session itself */
@@ -171,7 +177,7 @@ interface CliRequest {
 
 type CliAck =
   | ({ ok: true; kind: CliRequest['kind']; message: string } & Record<string, unknown>)
-  | { ok: false; error: string };
+  | ({ ok: false; error: string } & Record<string, unknown>);
 
 /** A user-facing refusal (goes into the ack verbatim). Anything else is an internal error. */
 class CliError extends Error {}
@@ -1073,7 +1079,7 @@ async function handleRepoRemove(req: CliRequest): Promise<CliAck> {
 }
 
 // ---------------------------------------------------------------------------
-// Driving other sessions (`ow send|stop|archive`)
+// Driving other sessions (`ow send|stop|archive|reopen`)
 // ---------------------------------------------------------------------------
 
 /** The live session a full id or unique id prefix names. */
@@ -1086,7 +1092,7 @@ function findTargetSession(raw: string | undefined): SdkSession {
   const matches = all.filter((s) => s.id.startsWith(q));
   if (matches.length === 0) {
     throw new CliError(
-      `No live session with id ${q}. Archived sessions can't be driven (reopen one in the app); see \`ow status\` or \`ow sessions\`.`
+      `No live session with id ${q}. Archived sessions can't be driven until they are reopened (\`ow reopen <id>\`, or the app's Archive); see \`ow status\` or \`ow sessions\`.`
     );
   }
   if (matches.length > 1) {
@@ -1300,11 +1306,127 @@ async function handleArchive(req: CliRequest): Promise<CliAck> {
     message: hadMessages
       ? `Archived session ${name}${running ? ' (its running turn was stopped)' : ''}${
           before.queuedTurns > 0 ? `; ${before.queuedTurns} queued turn${before.queuedTurns === 1 ? '' : 's'} dropped` : ''
-        }. Reopen it from the app's Archive.`
+        }. Reopen it with \`ow reopen ${target.id.slice(0, 8)}\` or from the app's Archive.`
       : `Closed session ${name}; it had no messages, so nothing was archived`,
     sessionId: target.id,
     archived: hadMessages,
   };
+}
+
+interface ReopenResult {
+  ok: boolean;
+  /** What the caller asked for, as typed */
+  query: string;
+  outcome: 'reopened' | 'already_live' | 'not_found' | 'ambiguous' | 'failed';
+  message: string;
+  sessionId?: string;
+  /** reopened: prompts of the turns that were still waiting when it was archived */
+  droppedTurns?: string[];
+  status?: CliSessionStatus;
+}
+
+async function reopenOne(query: string): Promise<ReopenResult> {
+  const live = get(sdkSessions);
+  const match = matchReopenTarget(
+    query,
+    live.map((s) => ({ id: s.id, name: sessionName(s) })),
+    (await archive.allRestorable()).map((e) => ({ id: e.id, name: e.name || e.id.slice(0, 8) }))
+  );
+  if (match.kind === 'none') {
+    return {
+      ok: false,
+      query,
+      outcome: 'not_found',
+      message: `No session with id ${query}, live or archived; see \`ow sessions\`.`,
+    };
+  }
+  if (match.kind === 'ambiguous') {
+    const { matches } = match;
+    return {
+      ok: false,
+      query,
+      outcome: 'ambiguous',
+      message: `Ambiguous session id prefix ${query} (${matches.length} match: ${matches
+        .slice(0, 5)
+        .map((m) => `${m.id.slice(0, 12)} "${m.name}"${m.live ? ' (live)' : ''}`)
+        .join(', ')}${matches.length > 5 ? ', …' : ''}). Use more characters.`,
+    };
+  }
+
+  const { id, name } = match.session;
+  const label = `"${name}" (${id})`;
+  if (match.kind === 'live') {
+    const session = findSession(id);
+    return {
+      ok: true,
+      query,
+      outcome: 'already_live',
+      message: `Session ${label} is already live; nothing to reopen`,
+      sessionId: id,
+      status: session && cliSessionStatus(session),
+    };
+  }
+
+  // Over the limit, the save that follows would archive the least recently active
+  // session: this one again, or another one nobody asked to close.
+  const { enabled, max_sessions } = get(settings).session_persistence;
+  if (enabled && live.length >= max_sessions) {
+    return {
+      ok: false,
+      query,
+      outcome: 'failed',
+      message: `Session ${label} was not reopened: ${live.length} sessions are live and the app keeps at most ${max_sessions}, so it would archive another one for it. Tell the user: they can close one, or raise "Maximum Sessions to Keep" in Settings → System.`,
+      sessionId: id,
+    };
+  }
+
+  try {
+    const restored = await archive.unarchiveEntry(id, { background: true });
+    const session = findSession(id);
+    if (!restored || !session) throw new Error('the app could not restore it');
+    const dropped = restored.droppedTurns;
+    return {
+      ok: true,
+      query,
+      outcome: 'reopened',
+      message: `Reopened session ${label}${
+        dropped.length > 0
+          ? `; ${dropped.length} turn${dropped.length === 1 ? '' : 's'} still queued when it was archived ${dropped.length === 1 ? 'was' : 'were'} dropped, not sent: ${dropped.map((p) => `"${firstLine(p)}"`).join(', ')}`
+          : ''
+      }`,
+      sessionId: id,
+      droppedTurns: dropped,
+      status: cliSessionStatus(session),
+    };
+  } catch (error) {
+    console.error(`[cli-inbox] Failed to reopen session ${id}:`, error);
+    return {
+      ok: false,
+      query,
+      outcome: 'failed',
+      message: `Session ${label} could not be reopened: ${error instanceof Error ? error.message : String(error)}`,
+      sessionId: id,
+    };
+  }
+}
+
+/**
+ * `ow reopen <id>...`: archived sessions back into the live list, the counterpart
+ * of `ow archive`. In the background: the active session and view don't change and
+ * no turn starts. One that fails doesn't stop the others; the ack is `ok: false`
+ * if any failed, with every outcome in `results`.
+ */
+async function handleReopen(req: CliRequest): Promise<CliAck> {
+  const queries = (req.targetSessionIds ?? []).map((q) => String(q).trim()).filter(Boolean);
+  if (queries.length === 0) throw new CliError('Missing session id');
+  const results: ReopenResult[] = [];
+  for (const query of queries) results.push(await reopenOne(query));
+  await flushCliStatus();
+  const failed = results.filter((r) => !r.ok);
+  if (failed.length > 0) {
+    return { ok: false, kind: 'reopen', error: failed.map((r) => r.message).join('\n'), results };
+  }
+  return { ok: true, kind: 'reopen', message: results.map((r) => r.message).join('\n'), results };
 }
 
 async function handlePing(req: CliRequest): Promise<CliAck> {
@@ -1355,6 +1477,8 @@ async function handle(req: CliRequest): Promise<CliAck> {
       return handleStop(req);
     case 'archive':
       return handleArchive(req);
+    case 'reopen':
+      return handleReopen(req);
     default:
       throw new CliError(`Unknown request kind "${String(req.kind)}"`);
   }

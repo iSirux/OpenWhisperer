@@ -1,5 +1,7 @@
 import { writable, get } from 'svelte/store';
 import { invoke } from '@tauri-apps/api/core';
+import { removeRecentlyClosed } from './recentlyClosed';
+import { withoutPendingWork } from '$lib/utils/reopenSession';
 
 export interface ArchiveEntry {
   id: string;
@@ -137,6 +139,18 @@ function createArchiveStore() {
       return result.entries[0] ?? null;
     },
 
+    /** Every restorable (sdk) entry, newest first. */
+    async allRestorable(): Promise<ArchiveEntry[]> {
+      const result = await invoke<ArchiveSearchResult>('get_archive_entries', {
+        query: null,
+        sessionType: 'sdk',
+        repoPath: null,
+        offset: 0,
+        limit: Number.MAX_SAFE_INTEGER,
+      });
+      return result.entries;
+    },
+
     /**
      * Get full session data for an archived entry
      */
@@ -147,35 +161,45 @@ function createArchiveStore() {
     /**
      * Unarchive a session: restore it from archive back to the active session list.
      * Returns the session id and type for navigation, or null if not restorable.
+     *
+     * `background` (for `ow reopen`): the user didn't ask for this, so the active
+     * session stays what it is, and nothing may start by itself: turns that were
+     * still waiting when it was archived are dropped (returned as `droppedTurns`).
      */
-    async unarchiveEntry(id: string): Promise<{ id: string; sessionType: string } | null> {
+    async unarchiveEntry(
+      id: string,
+      { background = false }: { background?: boolean } = {}
+    ): Promise<{ id: string; sessionType: string; droppedTurns: string[] } | null> {
       const result = await invoke<{ sessionData: unknown; sessionType: string }>('unarchive_entry', { id });
 
       if (result.sessionType === 'sdk') {
         const { persistedToSdkSession, saveSessionsToDisk } = await import('./sessionPersistence');
         const { sdkSessions, activeSdkSessionId } = await import('./sdkSessions');
 
-        const restored = persistedToSdkSession(result.sessionData as Parameters<typeof persistedToSdkSession>[0]);
+        let restored = persistedToSdkSession(result.sessionData as Parameters<typeof persistedToSdkSession>[0]);
 
         // Ensure restored session has a stable status
         if (restored.status === 'querying' || restored.status === 'initializing') {
           restored.status = 'idle';
         }
+        let droppedTurns: string[] = [];
+        if (background) ({ session: restored, droppedTurns } = withoutPendingWork(restored));
 
         // Add to live SDK sessions (guard against duplicates, use get+set since store doesn't expose update)
         const currentSessions = get(sdkSessions);
         if (!currentSessions.some(s => s.id === restored.id)) {
           sdkSessions.set([restored, ...currentSessions]);
         }
-        activeSdkSessionId.set(restored.id);
+        if (!background) activeSdkSessionId.set(restored.id);
+        removeRecentlyClosed(id);
 
         // Update local archive state
         entries.update(e => e.filter(entry => entry.id !== id));
-        totalCount.update(n => n - 1);
+        totalCount.update(n => Math.max(0, n - 1));
         archiveCount.update(n => Math.max(0, n - 1));
 
         await saveSessionsToDisk();
-        return { id, sessionType: result.sessionType };
+        return { id, sessionType: result.sessionType, droppedTurns };
       } else {
         console.warn(`[archive] Cannot restore session type: ${result.sessionType}`);
         return null;

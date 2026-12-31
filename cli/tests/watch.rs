@@ -259,12 +259,13 @@ fn transcript_since_prints_only_newer_messages_and_the_next_cursor() {
 }
 
 #[test]
-fn send_stop_and_archive_fail_fast_when_the_app_is_not_running() {
+fn send_stop_archive_and_reopen_fail_fast_when_the_app_is_not_running() {
     let app = AppDir::new();
     for args in [
         vec!["send", IDLE, "hello", "--json"],
         vec!["stop", IDLE, "--json"],
         vec!["archive", IDLE, "--json"],
+        vec!["reopen", ARCHIVED, "--json"],
     ] {
         let started = Instant::now();
         let output = app.run(&args);
@@ -276,6 +277,71 @@ fn send_stop_and_archive_fail_fast_when_the_app_is_not_running() {
         let leftovers = fs::read_dir(app.0.join("cli-inbox")).unwrap().count();
         assert_eq!(leftovers, 0, "{args:?}");
     }
+}
+
+/// Play the app: take the CLI's request out of the inbox and answer it.
+fn answer(app: &AppDir, ack: &Value) -> Value {
+    let inbox = app.0.join("cli-inbox");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        for entry in fs::read_dir(&inbox).unwrap().flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if let Some(id) = name.strip_suffix(".request.json") {
+                let request = serde_json::from_slice(&fs::read(entry.path()).unwrap()).unwrap();
+                fs::remove_file(entry.path()).unwrap();
+                let tmp = inbox.join(format!("{id}.tmp"));
+                fs::write(&tmp, ack.to_string()).unwrap();
+                fs::rename(tmp, inbox.join(format!("{id}.ack.json"))).unwrap();
+                return request;
+            }
+        }
+        assert!(Instant::now() < deadline, "CLI did not submit a request");
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn reopen_sends_every_id_and_points_at_status() {
+    let app = AppDir::new();
+    app.status(now_ms(), json!([live(IDLE, "idle", 4)]));
+    let child = app.ow(&["reopen", "cccc", IDLE]).spawn().unwrap();
+    let request = answer(&app, &json!({ "ok": true, "kind": "reopen", "message": "x", "results": [
+        { "ok": true, "query": "cccc", "outcome": "reopened", "sessionId": ARCHIVED,
+          "message": format!("Reopened session \"Old one\" ({ARCHIVED})") },
+        { "ok": true, "query": IDLE, "outcome": "already_live", "sessionId": IDLE,
+          "message": "Session \"Idle one\" is already live; nothing to reopen" }
+    ]}));
+    assert_eq!(request["kind"], "reopen");
+    assert_eq!(request["targetSessionIds"], json!(["cccc", IDLE]));
+
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let text = stdout(&output);
+    assert!(text.contains(&format!("Reopened session \"Old one\" ({ARCHIVED})")), "{text}");
+    assert!(text.contains("already live"), "{text}");
+    assert!(text.contains("ow status cccc4444 aaaa1111"), "{text}");
+}
+
+#[test]
+fn reopen_reports_a_failed_id_next_to_the_ones_that_worked() {
+    let app = AppDir::new();
+    app.status(now_ms(), json!([]));
+    let child = app.ow(&["reopen", "ffff", "cccc"]).spawn().unwrap();
+    answer(&app, &json!({ "ok": false, "kind": "reopen", "error": "No session with id ffff", "results": [
+        { "ok": false, "query": "ffff", "outcome": "not_found", "message": "No session with id ffff" },
+        { "ok": true, "query": "cccc", "outcome": "reopened", "sessionId": ARCHIVED, "message": "Reopened session" }
+    ]}));
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(stderr(&output).contains("error: No session with id ffff"), "{}", stderr(&output));
+    let text = stdout(&output);
+    assert!(text.contains("Reopened session") && text.contains("ow status cccc4444"), "{text}");
+}
+
+#[test]
+fn reopen_needs_an_id() {
+    let app = AppDir::new();
+    assert_eq!(app.run(&["reopen"]).status.code(), Some(2));
 }
 
 #[test]

@@ -8,8 +8,9 @@
 //! quick-action / chip edit) request simply stays in the inbox until the next
 //! launch. `sessions`, `transcript` and `repo list` read the app's files
 //! directly (see [`sessions`]); `status` and `wait` read the live status the
-//! running app publishes next to the inbox (see [`watch`]). `send`, `stop` and
-//! `archive` drive other sessions through the inbox and need the app running.
+//! running app publishes next to the inbox (see [`watch`]). `send`, `stop`,
+//! `archive` and `reopen` drive other sessions through the inbox and need the
+//! app running.
 
 mod appdata;
 mod git;
@@ -332,6 +333,17 @@ fn main() {
                 },
             )
         }
+        Command::Reopen { ids } => {
+            require_app(&cli, "reopen");
+            send(
+                &cli,
+                "reopen",
+                current_dir(),
+                Payload::Reopen {
+                    target_session_ids: ids.iter().map(|id| id.trim().to_string()).collect(),
+                },
+            )
+        }
         Command::Ping => send(&cli, "ping", current_dir(), Payload::Empty {}),
         Command::Doctor => {
             print_diagnostics(&cli);
@@ -374,8 +386,8 @@ fn main() {
                   and catch up on the next launch.\n\n\
                   Supervising other sessions: `status` and `wait` show what sessions are doing \
                   (working, waiting for the user, idle, failed); `transcript --since` reads only \
-                  their new messages; `send`, `stop` and `archive` act on them (app must be \
-                  running). `repo add` registers a folder so sessions can run in it.\n\n\
+                  their new messages; `send`, `stop` and `archive` act on them, and `reopen` \
+                  brings archived ones back (app must be running). `repo add` registers a folder so sessions can run in it.\n\n\
                   `sessions`, `transcript` and `repo list` read the app's files directly; \
                   `pile add`, `repo add` and quick-action / chip edits are applied by the app \
                   (on its next launch if it is closed).\n\n\
@@ -392,7 +404,7 @@ struct Cli {
     #[arg(long, global = true, help_heading = "Common options")]
     json: bool,
 
-    /// Seconds to wait (default: 120 for run, 100 for wait, 60 for send, 30 for accounts/archive/repo add, 10 otherwise)
+    /// Seconds to wait (default: 120 for run, 100 for wait, 60 for send/reopen, 30 for accounts/archive/repo add, 10 otherwise)
     #[arg(
         long,
         value_name = "SECONDS",
@@ -530,8 +542,8 @@ enum Command {
     },
     /// Close a session into the archive (refuses a running one unless --force)
     #[command(long_about = "Close a session the way the app's close button does: its agent \
-                  process ends and the session moves to the Archive, where the user can reopen \
-                  it. A session that is working or waiting for the user is refused unless --force, \
+                  process ends and the session moves to the Archive. `ow reopen <id>` brings it \
+                  back, as does the app's Archive view. A session that is working or waiting for the user is refused unless --force, \
                   which stops its turn first. Queued turns are dropped.\n\n\
                   Refuses the session running this command unless --self is passed.")]
     Archive {
@@ -544,6 +556,23 @@ enum Command {
         /// Allow archiving the session running this command
         #[arg(long = "self")]
         self_: bool,
+    },
+    /// Bring archived sessions back into the live list, idle (undoes `ow archive`)
+    #[command(long_about = "Take archived sessions out of the Archive and put them back in the list \
+                  of live sessions, idle, with their conversation, worktree, account, model and \
+                  name as they were. The counterpart of `ow archive`; find ids with \
+                  `ow sessions`.\n\n\
+                  Nothing starts and nothing is sent: turns that were still queued when the \
+                  session was archived are dropped and named. The user's view doesn't change. \
+                  Message a reopened session with `ow send`.\n\n\
+                  A session that is already live is reported, not an error. With several ids, one \
+                  that fails doesn't stop the others; the exit code is 1 if any failed. Refused \
+                  when the app already keeps its maximum number of live sessions, because it \
+                  would archive another one. Needs the app running.")]
+    Reopen {
+        /// Session ids or unique prefixes
+        #[arg(value_name = "ID", required = true)]
+        ids: Vec<String>,
     },
     /// Register, list or remove the repositories sessions can run in
     Repo {
@@ -1022,6 +1051,10 @@ enum Payload {
         #[serde(rename = "self")]
         self_: bool,
     },
+    #[serde(rename_all = "camelCase")]
+    Reopen {
+        target_session_ids: Vec<String>,
+    },
     Empty {},
 }
 
@@ -1333,7 +1366,7 @@ fn send_rendered(
     let timeout = cli.timeout.unwrap_or(match kind {
         "run" => 120,
         "accounts" | "archive" | "repo_add" => 30,
-        "send" => 60,
+        "send" | "reopen" => 60,
         _ => 10,
     });
     match inbox::poll_ack(&dir, &id, Duration::from_secs(timeout)) {
@@ -1408,6 +1441,13 @@ fn print_ack(cli: &Cli, kind: &str, ack: &Value, render: &Render) -> ! {
         exit(if ok { 0 } else { 1 });
     }
 
+    if kind == "reopen" {
+        if let Some(results) = ack.get("results").and_then(Value::as_array) {
+            print_reopen_results(results);
+            exit(if ok { 0 } else { 1 });
+        }
+    }
+
     if !ok {
         let message = ack
             .get("error")
@@ -1438,6 +1478,25 @@ fn print_ack(cli: &Cli, kind: &str, ack: &Value, render: &Render) -> ! {
         _ => {}
     }
     exit(0);
+}
+
+/// `ow reopen`: one line per id (failures on stderr), then where to look next.
+fn print_reopen_results(results: &[Value]) {
+    let mut live = Vec::new();
+    for result in results {
+        let message = field(result, "message");
+        if result.get("ok").and_then(Value::as_bool) == Some(true) {
+            println!("{message}");
+            if let Some(id) = result.get("sessionId").and_then(Value::as_str) {
+                live.push(sessions::short_id(id));
+            }
+        } else {
+            eprintln!("error: {message}");
+        }
+    }
+    if !live.is_empty() {
+        println!("See what they are doing: ow status {}", live.join(" "));
+    }
 }
 
 /// `ow accounts`: one row per account with its usage and pace headroom.
