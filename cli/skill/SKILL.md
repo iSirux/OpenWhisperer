@@ -150,6 +150,5 @@ ow chip list | add "<text>" | remove "<text>"
 - `ow wait` waits 100 seconds by default, under the Bash tool's 2-minute limit. Exit 4 means it timed out and the sessions are still working: just run it again. For longer waits raise both `--timeout` and the Bash tool timeout. Exit 1 with "not running" means the app is closed and nothing will progress.
 - `ow send`, `ow stop`, `ow archive`, `ow reopen` and `ow repo remove` need the app running and fail at once otherwise; nothing is left to fire later. `ow repo add` is kept and applied on the next launch.
 - You can't send to, stop, archive or wait on the session you are in: use `ow run --same-session` for your own follow-up; `ow stop --self` / `ow archive --self` exist but are rarely right.
-- Agents messaging each other in a chain with no user turn in between are cut off after 4 hops. If you hit that, stop and report to the user.
 - Never approve a plan or a permission prompt, or answer a question, on another session's behalf — the CLI can't, by design. Report it to the user.
 - `ow wait` on a session you just messaged waits for that message's turn too: a queued turn about to go out counts as still working.

@@ -506,8 +506,7 @@ enum Command {
                   draft sessions, archived sessions and the session running this command are \
                   refused (for your own session use `ow run --same-session`).\n\n\
                   The message is marked in the transcript as sent by your session, not typed by \
-                  the user, and the receiving agent is told the same. A chain of agents messaging \
-                  each other with no user turn in between is cut off after 4 hops.\n\n\
+                  the user, and the receiving agent is told the same.\n\n\
                   Follow the result with `ow wait <id>`.")]
     Send {
         /// Session id or a unique prefix of it

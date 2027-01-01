@@ -77,13 +77,6 @@ const STALE_MS = 60_000;
  * them in the inbox when the app does not answer, and they apply on next launch.
  */
 const DURABLE_KINDS: ReadonlySet<string> = new Set(['schedule', 'pile_add', 'quick_action', 'chip', 'repo_add']);
-/**
- * Agent-to-agent `ow send` chain limit: a message sent by a session whose own last
- * turn came from another agent counts one hop further. Past this, the send is
- * refused until the user types into one of them, so two agents can't keep each
- * other busy forever.
- */
-const MAX_AGENT_HOPS = 4;
 
 type Provider = 'claude' | 'openai';
 type CliEffort = 'off' | 'low' | 'medium' | 'high' | 'xhigh' | 'max';
@@ -1119,16 +1112,6 @@ function currentTurnPrompt(s: SdkSession): string | null {
   return null;
 }
 
-/** How far down an agent-to-agent chain a send from `invoking` would be (1 = first hop). */
-function nextHop(invoking: SdkSession | undefined): number {
-  if (!invoking) return 1;
-  for (let i = invoking.messages.length - 1; i >= 0; i--) {
-    const m = invoking.messages[i];
-    if (m.type === 'user' && !m.queued && !m.parentToolUseId) return (m.sentBy?.hop ?? 0) + 1;
-  }
-  return 1;
-}
-
 /**
  * Send-time provenance for an `ow send` turn, like the schedule notice:
  * descriptive only, so the receiving agent knows the words aren't the user's.
@@ -1159,12 +1142,6 @@ async function handleSend(req: CliRequest): Promise<CliAck> {
     throw new CliError('That is the session running this command. To queue a follow-up for yourself, use `ow run --same-session`.');
   }
   const invoking = findSession(req.sessionId);
-  const hop = nextHop(invoking);
-  if (hop > MAX_AGENT_HOPS) {
-    throw new CliError(
-      `Refused: this would be agent-to-agent message #${hop} in a row with no turn from the user in between (limit ${MAX_AGENT_HOPS}). Stop and report back to the user instead.`
-    );
-  }
 
   const before = cliSessionStatus(target);
   if (target.contextOverflow) {
@@ -1187,7 +1164,6 @@ async function handleSend(req: CliRequest): Promise<CliAck> {
   const sentBy: MessageSender = {
     via: 'cli',
     ...(invoking ? { sessionId: invoking.id, sessionName: sessionName(invoking) } : {}),
-    hop,
   };
   const parkedBefore = parkedTurnsOf(target).length;
   const cursor = target.messages.length;

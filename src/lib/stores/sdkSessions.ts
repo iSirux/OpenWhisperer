@@ -243,16 +243,13 @@ export interface SdkMessage {
 
 /**
  * Who sent a user turn through the `ow` CLI (`ow send`). Shown on the message so
- * the user can tell their own words from an agent's, and used to stop agents from
- * messaging each other in an endless chain (`hop`).
+ * the user can tell their own words from an agent's.
  */
 export interface MessageSender {
   via: 'cli';
   /** The sending agent session; absent when `ow send` ran outside any session (a terminal). */
   sessionId?: string;
   sessionName?: string;
-  /** Agent-to-agent hops since a turn the user typed: 1 = sent by a session the user prompted. */
-  hop: number;
 }
 
 export interface SdkUsage {

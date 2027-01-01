@@ -385,11 +385,10 @@ prints its `cursor` (JSON: `cursor`).
   exhausted). With `queue`: `queueTurnAfterSessions(…, 'session', …)`, sent now
   when idle with nothing parked, else parked as a "when this session is idle"
   turn with a ghost bubble. The transcript message carries `sentBy: { via:
-  'cli', sessionId?, sessionName?, hop }` (persisted as opaque `sentBy`), shown
+  'cli', sessionId?, sessionName? }` (persisted as opaque `sentBy`), shown
   as a "From agent · <name>" badge; the agent gets a descriptive
   `<system-message>` naming the sender (send-time only, like the schedule
-  notice). **Hop limit:** `hop` = the invoking session's last sent user turn's
-  `hop` + 1 (0 when the user typed it); above 4 the send is refused.
+  notice). There is no limit on how many messages agents may send each other.
 - `ow stop ID [--force] [--self]` — kind `stop` → `sdkSessions.stopQuery`.
   Nothing running → ok with `stopped: false`. The ack names the session and the
   prompt that started the stopped turn. A stop ends the whole agent process, so
